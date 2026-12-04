@@ -86,7 +86,10 @@ export const MOLDE_CON_DISENO = 'Ese molde viene con diseño incluido. Quitá la
 // páginas para el servidor y las páginas (PDF por mesa) para guardar en ESTA PC.
 // `dxfResumen` (MOLDE A MEDIDA, MAPA 623): el archivo es un PDF que armó esta computadora con el
 // resumen de un DXF (`nombres`, `talles`, `indices`): va por el camino A y el alta nombra la pieza.
-export async function prepararEnDosTiempos(archivo, { onA = null, onB = null, soloSiTraeDiseno = false, soloBase = false, manual = {}, enPc = false, dxfResumen = null, pool: poolAjeno = null } = {}) {
+// `revisarTalles` (MAPA 824): un molde con un TALLE DOBLE («2XL» y «2xl») NO se sube — se corta acá,
+// antes de mandar nada, con el cartel `mensajeTalleDoble` (la palabra la pasa la pantalla en
+// `variante` = {palabra, la, o}). Sólo RETOMAR las páginas de un molde que ya estaba lo apaga.
+export async function prepararEnDosTiempos(archivo, { onA = null, onB = null, soloSiTraeDiseno = false, soloBase = false, manual = {}, enPc = false, dxfResumen = null, pool: poolAjeno = null, revisarTalles = true, variante = null } = {}) {
   let pool = null
   let cerrado = false
   // `pool` ajeno (el molde a medida trae el suyo, ya con el motor cargado): lo cierra quien lo creó
@@ -120,6 +123,16 @@ export async function prepararEnDosTiempos(archivo, { onA = null, onB = null, so
     // el camino A lee el molde en UN hilo (el alta es secuencial); el B abre el archivo en todos
     pool = poolAjeno || crearPool(caminoA && esDxf ? 1 : hilosRecomendados(), () => new Worker(new URL('./obrero.worker.js', import.meta.url), { type: 'module' }), 'preparar molde')
     const info = await abrirEnPool(pool, bytes)
+    if (revisarTalles) {
+      const CA = await import('./molde/caminoA.js')
+      const dobles = CA.tallesDobles(info.talles || [])
+      if (dobles.length) {
+        const v = variante || {}
+        const e = new Error(CA.mensajeTalleDoble(dobles, v.palabra || 'talle', v.la || 'el', v.o || 'o'))
+        e.talleDoble = dobles
+        throw e
+      }
+    }
     if (caminoA) {
       let esA = esDxf || !!dxfResumen
       if (!esA) {
@@ -175,7 +188,7 @@ export async function prepararEnDosTiempos(archivo, { onA = null, onB = null, so
     }
   } catch (e) {
     cerrar()
-    if (e && (e.capacidad || e.conDiseno)) throw e   // el aviso del molde con diseño va tal cual
+    if (e && (e.capacidad || e.conDiseno || e.talleDoble)) throw e   // estos avisos van tal cual
     throw new Error(mensajeDeError(e))
   }
 }

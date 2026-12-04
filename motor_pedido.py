@@ -565,8 +565,72 @@ def talles_orden_archivo(path, talles):
         return list(talles)
 
 
-def _talles_de_plantilla(doc):
+def _clave_talle(t):
+    """Cuándo dos talles son EL MISMO: sin mayúsculas ni espacios de los costados («2XL» = «2xl» =
+    «2Xl » ). Regla del usuario (2026-12-03, MAPA 823) y la misma que ya usa la base (MSSQL CI, ver
+    `db._igual_sql`) y la planilla del pedido. Gemelo: `claveTalle` (frontend/src/motor/molde/caminoA.js)."""
+    return str(t if t is not None else "").strip().lower()
+
+
+def talles_dobles(nombres):
+    """🔴 TALLE DOBLE = EL MOLDE NO ENTRA (regla del usuario 2026-12-03, MAPA 824): «si se repite el
+    talle no me debe dejar subir el molde; que me diga este talle está doble así y así». `nombres` = las
+    capas del archivo (`piezas_con_diseno.talles_del_molde`, sirve también sobre la cáscara). Devuelve
+    los grupos de nombres DISTINTOS que son el mismo talle: [["2XL", "2xl"], …]. Dos capas con el
+    nombre IDÉNTICO no cuentan (CorelDRAW repite la capa en cada página: es la misma). Las capas de
+    sistema («Capa 1», «Fondo»…) no son talles. Gemelo: `tallesDobles` (molde/caminoA.js)."""
+    por = {}
+    for n in nombres or []:
+        if not n or n in CAPAS_SISTEMA:
+            continue
+        g = por.setdefault(_clave_talle(n), [])
+        if n not in g:
+            g.append(n)
+    return [g for g in por.values() if len(g) > 1]
+
+
+def mensaje_talle_doble(grupos, palabra="talle", la="el", o="o"):
+    """El cartel que frena la subida (gemelo `mensajeTalleDoble`), con la palabra de la variante."""
+    def _y(g):
+        return ", ".join(f"«{x}»" for x in g[:-1]) + f" y «{g[-1]}»"
+    pal = str(palabra or "talle").lower()
+    cuales = "; ".join(f"{la} {pal} «{g[0]}» está doble ({_y(g)})" for g in grupos)
+    return (f"No se subió el molde: {cuales}. Es {la} mism{o} {pal} aunque cambien las mayúsculas: "
+            f"dejá una sola capa por {pal} (o cambiale el nombre a una) y volvé a subirlo.")
+
+
+def _sin_talles_repetidos(talles):
+    """(talles sin repetir, [(el que quedó, el repetido)]). Gana el PRIMERO en el orden del archivo;
+    la capa repetida no se carga como otro talle (la base no puede guardar dos talles que sólo
+    cambian en mayúsculas: MAPA 822) y el alta lo avisa con `aviso_talles_repetidos`."""
+    vistos, quedan, rep = {}, [], []
+    for t in talles:
+        k = _clave_talle(t)
+        if k in vistos:
+            rep.append((vistos[k], t))
+            continue
+        vistos[k] = t
+        quedan.append(t)
+    return quedan, rep
+
+
+def aviso_talles_repetidos(rep):
+    """El texto del aviso (gemelo `avisoTallesRepetidos`). No frena la carga: el molde entra igual."""
+    return [f"Se repite el talle «{b}» (es el mismo que «{a}»): se usó la capa «{a}» y la capa «{b}» "
+            f"no se cargó. Si son talles distintos, cambiale el nombre a una de las dos capas."
+            for a, b in rep]
+
+
+def talles_repetidos(doc):
+    """Las capas de talle que se descartaron por repetidas: [(el que quedó, el repetido)]."""
+    return _sin_talles_repetidos(_talles_de_plantilla(doc, _con_repetidos=True))[1]
+
+
+def _talles_de_plantilla(doc, _con_repetidos=False):
     """Capas con dibujo que NO son de sistema → talles, en el orden del archivo.
+
+    🔴 TALLES REPETIDOS (MAPA 823): «2XL» y «2xl» son el mismo talle; queda el primero del archivo
+    (`_sin_talles_repetidos`). `_con_repetidos` es sólo para `talles_repetidos`, que los quiere ver.
 
     Excepción del talle «0»: `CAPAS_SISTEMA` lo descarta porque en un DXF la capa "0" es la capa
     por defecto de AutoCAD y suele traer basura. Pero «0» también es un TALLE legítimo en la curva
@@ -597,7 +661,8 @@ def _talles_de_plantilla(doc):
         _gen = [n for n in CAPAS_GENERICAS if cnt.get(n)]
         if len(_gen) == 1:
             con_dibujo = {_gen[0]}
-    return _ordenar_por_archivo(doc, con_dibujo)
+    _ord = _ordenar_por_archivo(doc, con_dibujo)
+    return _ord if _con_repetidos else _sin_talles_repetidos(_ord)[0]
 
 
 def _etiqueta_de_mesa(doc_talle, mesa):
@@ -624,6 +689,7 @@ def alta_plantilla(path):
     doc = _abrir(path)
     talles = _talles_de_plantilla(doc)
     registro, problemas, advertencias = {}, [], []
+    advertencias += aviso_talles_repetidos(talles_repetidos(doc))     # no frena: entra igual (MAPA 823)
     mesas_por_pieza = {}   # pieza -> set de mesas donde apareció
 
     if not talles:
@@ -1888,6 +1954,7 @@ def alta_plantilla_manual(path, asignaciones, mesa, talle_ref, indices=None, emp
 
     talles_mesas = _talles_con_molde(doc)
     registro, problemas, advertencias = {}, [], []
+    advertencias += aviso_talles_repetidos(talles_repetidos(doc))     # MAPA 823
     sobrantes_por_talle = {}   # talle -> piezas dibujadas que ningún nombre reclamó
     _pzs_talle, _sobra_talle = {}, {}   # contornos y sobrantes de cada talle (2ª pasada)
     # Talles que el usuario decidió NO cargar (opción «cargar sin esos talles» del aviso de piezas

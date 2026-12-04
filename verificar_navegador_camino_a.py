@@ -192,6 +192,22 @@ def sintetico_etiquetas(carpeta):
     return ruta
 
 
+def sintetico_talles_repetidos(carpeta):
+    """MAPA 823: capas «2XL», «M» y «2xl». «2xl» es el MISMO talle que «2XL»: queda el primero del
+    archivo, la capa repetida no se carga y el alta avisa «Se repite el talle» sin frenar."""
+    doc = fitz.open()
+    G, M, g = doc.add_ocg("2XL"), doc.add_ocg("M"), doc.add_ocg("2xl")
+    for _ in range(2):
+        doc.new_page(width=2000, height=2000)
+    for i, (oc, esc) in enumerate(((M, 1.0), (G, 1.2), (g, 1.25))):
+        _pieza(doc[0], 100 + i * 600, 200, 400 * esc, 1300 * esc, oc)
+        _pieza(doc[1], 100 + i * 600, 200, 300 * esc, 700 * esc, oc, "rect")
+    ruta = os.path.join(carpeta, "plantilla.ai")
+    doc.save(ruta)
+    doc.close()
+    return ruta
+
+
 def sintetico_referencia(carpeta):
     """Un bloque de piezas por talle, capa «Referencia», «0» con basura, talles con más piezas."""
     doc = fitz.open()
@@ -367,7 +383,8 @@ if __name__ == "__main__":
     sint = tempfile.mkdtemp(prefix="verif_camino_a_sint_")
     try:
         for nombre, gen in (("sintético: etiquetas de texto", sintetico_etiquetas),
-                            ("sintético: capa Referencia y talles desparejos", sintetico_referencia)):
+                            ("sintético: capa Referencia y talles desparejos", sintetico_referencia),
+                            ("sintético: talle repetido «2XL»/«2xl» (MAPA 823)", sintetico_talles_repetidos)):
             carpeta = os.path.join(sint, nombre.split(":")[0] + str(len(os.listdir(sint))))
             os.makedirs(carpeta)
             ruta = gen(carpeta)

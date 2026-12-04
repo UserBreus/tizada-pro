@@ -10628,9 +10628,14 @@ export default function App() {
     // «ninguna capa de talle» lo dice el título, con la palabra de la variante que eligió el usuario
     // (el alta, gemelo py/js, no la conoce y escribe «talle» fijo). MAPA 810.
     const _ruido = (s) => /falta la etiqueta de texto|^No se encontró ninguna capa de talle/.test(String(s || ''));
-    const probl = (data.problemas || []).filter(s => !_ruido(s)), adv = data.advertencias || [];
-    const extra = data.nombres_conservados ? [`Nombres conservados del molde anterior: ${data.nombres_conservados}`] : [];
     const _gT = generoTerm(term.variante);
+    // «Se repite el talle …» (MAPA 823): el alta (gemelo py/js) escribe «talle» fijo; acá va con la
+    // palabra de la variante que eligió el usuario. No frena: el molde entró igual.
+    const _vr = term.variante.toLowerCase();
+    const _conPalabra = (s) => String(s || '').replace(/^Se repite el talle «/, `Se repite ${_gT.la} ${_vr} «`)
+      .replace(/» \(es el mismo que «/, `» (es ${_gT.la} mism${_gT.o} que «`);
+    const probl = (data.problemas || []).filter(s => !_ruido(s)), adv = (data.advertencias || []).map(_conPalabra);
+    const extra = data.nombres_conservados ? [`Nombres conservados del molde anterior: ${data.nombres_conservados}`] : [];
     if (!nTalles) {
       setAvisoMolde({ tipo: 'error', titulo: `El molde entró pero no se le reconoció ${_gT.ningun} ${term.variante.toLowerCase()}`,
         lineas: [...probl, ...adv, `Sin ${_gT.pl} no se puede usar. Nombral${_gT.os} en «Moldería» (el panel de ${_gT.pl}) y las piezas aparecen solas.`] });
@@ -16956,10 +16961,13 @@ export default function App() {
     if (!(await navegadorPreparaMoldes())) return null;
     const clave = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     fase({ fase: 'preparando', nota: 'Abriendo el archivo en tu computadora…' });
+    const _gV = generoTerm(term.variante);
     const prep = await prepararEnDosTiempos(archivo, {
       soloSiTraeDiseno: detectar,
       soloBase: base,
       enPc,
+      // talle doble = el molde no entra, con la palabra de la variante (MAPA 824)
+      variante: { palabra: term.variante, la: _gV.la, o: _gV.o },
       onA: (a) => fase({ fase: 'preparando', nota: a.texto }),
       onB: (b) => setPrepPaginas(p => p[clave] ? ({ ...p, [clave]: { ...p[clave], texto: b.texto,
         pct: b.total ? Math.round(100 * b.hecho / b.total) : p[clave].pct } }) : p),
@@ -17044,7 +17052,9 @@ export default function App() {
         if (!r.ok) throw new Error('No se pudo bajar el archivo del molde');
         archivo = new File([await r.blob()], 'plantilla.ai');
       }
-      const prep = await prepararEnDosTiempos(archivo, { manual, enPc: !!_shaPc,
+      // RETOMAR un molde que ya está cargado: no se le revisa el talle doble (MAPA 824), si no
+      // un molde viejo con «2XL»/«2xl» quedaría trabado sin páginas
+      const prep = await prepararEnDosTiempos(archivo, { manual, enPc: !!_shaPc, revisarTalles: false,
         onA: (a) => setPrepPaginas(p => p[clave] ? ({ ...p, [clave]: { ...p[clave], texto: a.texto } }) : p),
         onB: (b) => setPrepPaginas(p => p[clave] ? ({ ...p, [clave]: { ...p[clave], texto: b.texto,
           pct: b.total ? Math.round(100 * b.hecho / b.total) : p[clave].pct } }) : p),

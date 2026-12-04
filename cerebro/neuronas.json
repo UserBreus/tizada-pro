@@ -1219,9 +1219,14 @@
         [
           "servidor.py",
           "_productos_cambiados"
+        ],
+        [
+          "db.py",
+          "def _igual_sql"
         ]
       ],
       "palabras": [
+        "_igual_sql",
         "abrir_compartida",
         "cerrar_compartida",
         "_cursor_compartido",
@@ -1235,13 +1240,16 @@
         "Para MODIFICAR el catálogo: _cargar_catalogo_para_editar(), nunca _cargar_catalogo().",
         "Un doble de `db` en un contrato que llama un GET tiene que contestar `filas(\"SELECT legacy_id, registro_rev FROM producto\")` (las revisiones se leen todas juntas, MAPA 582); un doble que devuelve None da 422 «'NoneType' object is not iterable».",
         "Guardar el catálogo re-proyecta a las tablas SÓLO los moldes que cambiaron (`db.guardar_catalogo(..., solo=)` + `_productos_cambiados(base, cat)`); sin copia de partida, todos. Los dobles de `guardar_catalogo` en los contratos aceptan `solo` (MAPA 694).",
-        "Todo doble de `db.guardar_catalogo` en un contrato acepta `solo=None` (MAPA 694/698: sin eso el contrato de la integración daba 500 al tomar un pedido)."
+        "Todo doble de `db.guardar_catalogo` en un contrato acepta `solo=None` (MAPA 694/698: sin eso el contrato de la integración daba 500 al tomar un pedido).",
+        "🔴 La base es Modern_Spanish_CI_AS: para un UNIQUE «2XL» = «2xl» = «2xl ». Todo upsert por nombre (talle, variable, diseño…) busca la fila existente con `_igual_sql(nombre)`, NUNCA con un dict de Python exacto (MAPA 822). En `guardar_registro` el talle queda escrito como lo trae el registro; desde la config del catálogo NO se renombra."
       ],
       "cicatrices": [
         "MAPA 582: cada GET /api/productos abría 14 conexiones (0,43 s c/u con la PC ocupada).",
-        "2026-10-13 (MAPA 694): en el publicado cada guardado del catálogo tardaba 1,7–2,2 s porque re-proyectaba TODOS los moldes; cambiar la medida de una bandera guardaba 2-3 veces."
+        "2026-10-13 (MAPA 694): en el publicado cada guardado del catálogo tardaba 1,7–2,2 s porque re-proyectaba TODOS los moldes; cambiar la medida de una bandera guardaba 2-3 veces.",
+        "2026-12-03 (MAPA 822): en el publicado, nombrar piezas de un molde daba «la base de datos rechazó el dato (ya existe uno igual)» todo el día: la fila de talle estaba «2XL», el registro traía «2xl», el dict exacto no la encontraba y el INSERT chocaba contra UQ_talle."
       ],
       "contratos": [
+        "verificar_talle_mayusculas.py",
         "verificar_db_conexiones.py",
         "verificar_db_transacciones.py",
         "verificar_catalogo_candado.py",
@@ -1252,7 +1260,8 @@
         549,
         582,
         624,
-        694
+        694,
+        822
       ],
       "memoria": "test-no-toca-mssql.md",
       "conexiones": [
@@ -5606,9 +5615,53 @@
         [
           "frontend/src/App.jsx",
           "const avisarAltaMolde"
+        ],
+        [
+          "motor_pedido.py",
+          "def _sin_talles_repetidos"
+        ],
+        [
+          "motor_pedido.py",
+          "def aviso_talles_repetidos"
+        ],
+        [
+          "frontend/src/motor/molde/caminoA.js",
+          "export function sinTallesRepetidos"
+        ],
+        [
+          "frontend/src/motor/molde/caminoA.js",
+          "export const avisoTallesRepetidos"
+        ],
+        [
+          "motor_pedido.py",
+          "def talles_dobles"
+        ],
+        [
+          "motor_pedido.py",
+          "def mensaje_talle_doble"
+        ],
+        [
+          "frontend/src/motor/molde/caminoA.js",
+          "export function tallesDobles"
+        ],
+        [
+          "frontend/src/motor/molde/caminoA.js",
+          "export function mensajeTalleDoble"
+        ],
+        [
+          "frontend/src/motor/prepararMolde.js",
+          "revisarTalles"
+        ],
+        [
+          "servidor.py",
+          "MP.talles_dobles(_PDc.talles_del_molde("
         ]
       ],
       "palabras": [
+        "está doble",
+        "talle doble",
+        "se repite el talle",
+        "talle repetido",
         "nombrar piezas",
         "nombre de las piezas",
         "agrupar",
@@ -5628,17 +5681,25 @@
         "La palabra es la de la VARIANTE configurada (`term.variante`, por defecto «Talle»): ningún texto nuevo de esta parte escribe «talle» fijo.",
         "Con el molde sin variante (`sin_variantes`/`falta_nombrar_variantes` sin `resuelto`) NO se muestra: el emparejado no puede leer piezas.",
         "Variables › Grupos manda a Moldería › Nombrar piezas: el botón de Moldería tiene que existir para todo molde que Variables pueda abrir (si no, círculo sin salida).",
-        "En «mi molde» (`modoMiMolde`) «Indicar qué es cada pieza →» PRENDE el nombrado ahí mismo (`activarEmparejar(true, 'simple')`), no navega a Variables."
+        "En «mi molde» (`modoMiMolde`) «Indicar qué es cada pieza →» PRENDE el nombrado ahí mismo (`activarEmparejar(true, 'simple')`), no navega a Variables.",
+        "🔴 TALLE DOBLE = EL MOLDE NO SE SUBE (regla del usuario, MAPA 824; la 823 lo dejaba entrar y se corrigió): «2XL», «2xl», «2Xl» son EL MISMO talle (`_clave_talle` ↔ `claveTalle`: strip + minúsculas). `talles_dobles` ↔ `tallesDobles` (nombres DISTINTOS con la misma clave; el nombre idéntico repetido —Corel, una capa por página— y `CAPAS_SISTEMA` no cuentan). Dos puertas: `prepararEnDosTiempos` (navegador, antes de mandar nada; `revisarTalles: false` sólo al RETOMAR un molde ya cargado) y `_procesar_molde_subido` (servidor, 422 antes de guardar). Cartel `mensaje_talle_doble` ↔ `mensajeTalleDoble`, idéntico, con la palabra de la variante: «el talle «2XL» está doble («2XL» y «2xl»)». «Nombrar variantes» y «Separar por piezas» tampoco dejan armar un talle doble.",
+        "Red para moldes YA cargados con un talle doble (MAPA 823): `_talles_de_plantilla` ↔ `tallesDePlantilla` dejan el primero del archivo y las altas avisan «Se repite el talle …» (`aviso_talles_repetidos` ↔ `avisoTallesRepetidos`): nombrar piezas de un molde viejo no se traba."
       ],
       "cicatrices": [
         "2026-11-11 (MAPA 809): un molde de talle único (DXF «totebag» con capa «Único», .ai con todo en «Capa 1» ya nombrada) no mostraba «Nombrar piezas» (`tallesMolde.length > 1`) y Variables decía «nombralas en Moldería»: no había forma de nombrar. Ya estaba sospechado en MAPA 574 (3) sin arreglar.",
-        "2026-11-11 (MAPA 810): un .ai con todo en «Capa 1» entraba con «no se le reconoció ningún talle … cada talle debe ser una capa (M, 3XL, 16…)» y el visor trabado en «Falta nombrar» hasta repartir piezas a mano; el aviso de subida mandaba a «Variables → Paso 1» (no existe). El usuario: «se carga lo que queramos; si quiero una sola pieza, una sola pieza»."
+        "2026-11-11 (MAPA 810): un .ai con todo en «Capa 1» entraba con «no se le reconoció ningún talle … cada talle debe ser una capa (M, 3XL, 16…)» y el visor trabado en «Falta nombrar» hasta repartir piezas a mano; el aviso de subida mandaba a «Variables → Paso 1» (no existe). El usuario: «se carga lo que queramos; si quiero una sola pieza, una sola pieza».",
+        "2026-12-03 (MAPA 823→824): la 823 dejaba ENTRAR un molde con «2XL» y «2xl» (quedaba la primera capa y avisaba). El usuario lo corrigió: «si se repite el talle no me debe dejar subir el molde, que me diga este talle está doble así y así». Ahora se frena en el navegador y en el servidor antes de guardar nada."
       ],
-      "contratos": [],
+      "contratos": [
+        "verificar_talles_repetidos.py",
+        "verificar_navegador_camino_a.py"
+      ],
       "mapa": [
         574,
         809,
-        810
+        810,
+        823,
+        824
       ],
       "memoria": "nombrar-con-un-talle.md",
       "conexiones": [

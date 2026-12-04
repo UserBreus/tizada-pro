@@ -649,6 +649,19 @@ def piezas_de_molde(legacy_pid):
                  "FROM pieza WHERE producto_id=? ORDER BY id_en_molde", pid)
 
 
+def _igual_sql(s):
+    """La clave con la que SQL Server decide si dos nombres son «el mismo» para un UNIQUE.
+
+    🔴 La base es `Modern_Spanish_CI_AS`: NO distingue mayúsculas («2XL» = «2xl») y además ignora
+    los espacios del final («2xl » = «2xl»). Los upserts por nombre (talle, variable, diseño)
+    buscaban con un dict de Python, que SÍ distingue: no encontraban la fila «2XL», intentaban
+    insertar «2xl» y la base cortaba con «Violation of UNIQUE KEY constraint» → al usuario le
+    salía «la base de datos rechazó el dato (ya existe uno igual)» al nombrar una pieza de un
+    molde, sin que existiera nada igual a la vista (2026-12-03, MAPA 822). Toda búsqueda de
+    «¿ya está esta fila?» contra una columna UNIQUE de texto se hace con esta clave."""
+    return str(s if s is not None else "").rstrip(" ").lower()
+
+
 def _norm_generico(nombre):
     """'Manga 2' -> ('Manga', 2). Para separar el nombre de uso del número."""
     import re
@@ -723,17 +736,26 @@ def _proyectar_un_producto(pid, p, cur=None):
             return _proyectar_un_producto(pid, p, c2)
     # ── TALLES: upsert por nombre; el orden se actualiza ────────────────────────────────
     cur.execute("SELECT id, nombre FROM talle WHERE producto_id=?", pid)
-    t_exist = {r[1]: r[0] for r in cur.fetchall()}
-    cfg_talles = []
+    # 🔴 Clave `_igual_sql` (como compara la base, MAPA 822): «2XL» de la config y «2xl» del
+    # registro son LA MISMA fila; con un dict exacto se intentaba insertarla otra vez y la base
+    # rechazaba el guardado del catálogo. El nombre NO se toca acá: lo escribe el registro
+    # (`guardar_registro`), que es quien manda sobre la geometría.
+    t_exist = {_igual_sql(r[1]): r[0] for r in cur.fetchall()}
+    cfg_talles = set()
     for i, t in enumerate(p.get("talles") or p.get("variantes_talles") or []):
         nom = t if isinstance(t, str) else t.get("nombre")
         if not nom:
             continue
-        cfg_talles.append(nom)
-        if nom in t_exist:
-            cur.execute("UPDATE talle SET orden=? WHERE id=?", i, t_exist[nom])
+        k = _igual_sql(nom)
+        if k in cfg_talles:
+            continue              # la config repite el talle con otra grafía: ya está
+        cfg_talles.add(k)
+        if k in t_exist:
+            cur.execute("UPDATE talle SET orden=? WHERE id=?", i, t_exist[k])
         else:
-            cur.execute("INSERT INTO talle (producto_id, nombre, orden) VALUES (?,?,?)", pid, nom, i)
+            cur.execute("INSERT INTO talle (producto_id, nombre, orden) OUTPUT INSERTED.id VALUES (?,?,?)",
+                        pid, nom, i)
+            t_exist[k] = int(cur.fetchone()[0])
     # Talles que la config ya no lista: se van SOLO si nada los referencia. Si el registro
     # del molde todavia los tiene (pieza_talle) se quedan: la geometria manda sobre la config.
     for nom, tid in t_exist.items():
@@ -754,24 +776,28 @@ def _proyectar_un_producto(pid, p, cur=None):
 
     # ── VARIABLES: upsert por clave; la relacion con piezas se rehace entera ───────────
     cur.execute("SELECT id, clave FROM variable WHERE producto_id=?", pid)
-    v_exist = {r[1]: r[0] for r in cur.fetchall()}
+    # clave `_igual_sql` (MAPA 822): «Remera» y «remera» son la misma fila para el UNIQUE
+    v_exist = {_igual_sql(r[1]): r[0] for r in cur.fetchall()}
     cur.execute("DELETE FROM variable_pieza WHERE variable_id IN (SELECT id FROM variable WHERE producto_id=?)", pid)
     cfg_claves = set()
     for i, v in enumerate(p.get("variantes") or []):
         clave = v.get("clave")
         if not clave:
             continue
-        cfg_claves.add(clave)
+        k = _igual_sql(clave)
+        cfg_claves.add(k)
         _aco = _j.dumps(v.get("acomodo")) if v.get("acomodo") is not None else None
         _ord = _j.dumps(v.get("orden")) if v.get("orden") is not None else None
-        if clave in v_exist:
-            vid = v_exist[clave]
-            cur.execute("UPDATE variable SET label=?, acomodo=?, orden=? WHERE id=?",
-                        v.get("label") or clave, _aco, _ord, vid)
+        if k in v_exist:
+            vid = v_exist[k]
+            # la clave queda escrita como la tiene la config (si cambió sólo la mayúscula)
+            cur.execute("UPDATE variable SET clave=?, label=?, acomodo=?, orden=? WHERE id=?",
+                        clave, v.get("label") or clave, _aco, _ord, vid)
         else:
             cur.execute("INSERT INTO variable (producto_id, clave, label, acomodo, orden) OUTPUT INSERTED.id VALUES (?,?,?,?,?)",
                         pid, clave, v.get("label") or clave, _aco, _ord)
             vid = int(cur.fetchone()[0])
+            v_exist[k] = vid
         for val in (v.get("valores") or []):
             nid = pieza_por_leg.get(val.get("pieza_id"))   # la pieza YA existe (del molde)
             if nid is None:
@@ -790,7 +816,7 @@ def _proyectar_un_producto(pid, p, cur=None):
 
     # ── DISENOS: upsert por nombre ─────────────────────────────────────────────────────
     cur.execute("SELECT id, nombre FROM diseno WHERE producto_id=?", pid)
-    d_exist = {r[1]: r[0] for r in cur.fetchall()}
+    d_exist = {_igual_sql(r[1]): r[0] for r in cur.fetchall()}   # clave `_igual_sql` (MAPA 822)
     cfg_dis = set()
     disenos = p.get("disenos") or []
     if isinstance(disenos, list):
@@ -798,14 +824,19 @@ def _proyectar_un_producto(pid, p, cur=None):
             nom = d if isinstance(d, str) else (d.get("nombre") or d.get("id"))
             if not nom:
                 continue
-            cfg_dis.add(nom)
+            k = _igual_sql(nom)
+            if k in cfg_dis:
+                continue          # dos diseños que sólo cambian en mayúsculas: la base guarda uno
+            cfg_dis.add(k)
             slug = None if isinstance(d, str) else d.get("slug")
             _pri = 1 if (isinstance(d, dict) and d.get("principal")) else 0
-            if nom in d_exist:
-                cur.execute("UPDATE diseno SET slug=?, es_principal=? WHERE id=?", slug, _pri, d_exist[nom])
+            if k in d_exist:
+                cur.execute("UPDATE diseno SET nombre=?, slug=?, es_principal=? WHERE id=?",
+                            nom, slug, _pri, d_exist[k])
             else:
-                cur.execute("INSERT INTO diseno (producto_id, nombre, slug, es_principal) VALUES (?,?,?,?)",
+                cur.execute("INSERT INTO diseno (producto_id, nombre, slug, es_principal) OUTPUT INSERTED.id VALUES (?,?,?,?)",
                             pid, nom, slug, _pri)
+                d_exist[k] = int(cur.fetchone()[0])
     for nom, did in d_exist.items():
         if nom in cfg_dis:
             continue
@@ -863,12 +894,32 @@ def guardar_registro(legacy_pid, piezas, reg):
         # TALLES del molde (upsert por nombre)
         talles = sorted({t for por_t in (reg or {}).values() for t in (por_t or {})})
         cur.execute("SELECT id, nombre FROM talle WHERE producto_id=?", pid)
-        t_id = {r[1]: r[0] for r in cur.fetchall()}
+        # 🔴 Se busca como compara la BASE (`_igual_sql`: sin mayúsculas ni espacios finales), no
+        # como compara Python. Con un dict exacto, una fila «2XL» (de la config del catálogo o de
+        # un registro anterior) no se encontraba para «2xl», se insertaba y la base cortaba
+        # «ya existe uno igual» en CADA nombrado de pieza de ese molde (MAPA 822).
+        t_base = {_igual_sql(r[1]): (r[0], r[1]) for r in cur.fetchall()}
+        t_id, ya_renombrado = {}, set()
         for i, t in enumerate(talles):
-            if t not in t_id:
+            k = _igual_sql(t)
+            if k in t_base:
+                tid, nom_base = t_base[k]
+                # La geometría manda: la fila queda escrita como la trae el registro, así
+                # `leer_registro` devuelve exactamente lo que se guardó. Si el registro trae las
+                # dos grafías («2XL» y «2xl») para la base son UNA sola: gana la primera y no se
+                # la renombra de ida y vuelta dentro del mismo guardado.
+                if nom_base != t and tid not in ya_renombrado:
+                    cur.execute("UPDATE talle SET nombre=? WHERE id=?", t, tid)
+                    t_base[k] = (tid, t)
+                ya_renombrado.add(tid)
+                t_id[t] = tid
+            else:
                 cur.execute("INSERT INTO talle (producto_id, nombre, orden) OUTPUT INSERTED.id VALUES (?,?,?)",
                             pid, t, i)
-                t_id[t] = int(cur.fetchone()[0])
+                tid = int(cur.fetchone()[0])
+                t_base[k] = (tid, t)
+                ya_renombrado.add(tid)
+                t_id[t] = tid
         fila_id = {}
         for pz in (piezas or []):
             num = pz.get("id")
@@ -891,14 +942,16 @@ def guardar_registro(legacy_pid, piezas, reg):
         # server por cada guardado de un nombre. `fast_executemany` las manda juntas.
         _con_im = _pt_tiene_idx_mesa(cur)
         _filas_pt = []
+        _pt_vistos = set()        # PK (pieza_id, talle_id): «2XL» y «2xl» son el mismo talle_id
         for clave, por_t in (reg or {}).items():
             fid = fila_id.get(clave)
             if fid is None:
                 continue
             for t, inf in (por_t or {}).items():
                 tid = t_id.get(t)
-                if tid is None or not isinstance(inf, dict):
+                if tid is None or not isinstance(inf, dict) or (fid, tid) in _pt_vistos:
                     continue
+                _pt_vistos.add((fid, tid))
                 _f = (fid, tid, inf.get("mesa"), inf.get("pieza_idx"),
                       _j.dumps(inf.get("ancla"), ensure_ascii=False) if inf.get("ancla") is not None else None,
                       _j.dumps(inf.get("bbox_mu")) if inf.get("bbox_mu") is not None else None,

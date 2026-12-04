@@ -236,7 +236,56 @@ export function ordenarPorArchivo(molde, nombres) {
  * otro (`PYTHONHASHSEED`). Acá van en el orden en que aparecen en el archivo; sólo importa cuando
  * una capa con dibujo no figura en `/Order`, cosa que Illustrator no produce.
  */
-export function tallesDePlantilla(molde) {
+/** `_clave_talle`: cuándo dos talles son EL MISMO — sin mayúsculas ni espacios de los costados
+ *  («2XL» = «2xl» = «2Xl »). Regla del usuario (MAPA 823), la misma que la base (`db._igual_sql`). */
+export const claveTalle = (t) => pyStrip(String(t == null ? '' : t)).toLowerCase()
+
+/** 🔴 `talles_dobles` (MAPA 824): el molde con un talle doble («2XL» y «2xl») NO ENTRA. `nombres` =
+ *  las capas del archivo (`tallesDelMolde`). Grupos de nombres DISTINTOS que son el mismo talle; dos
+ *  capas con el nombre idéntico no cuentan (Corel repite la capa por página) y las de sistema tampoco. */
+export function tallesDobles(nombres) {
+  const por = new Map()
+  for (const n of nombres || []) {
+    if (!n || CAPAS_SISTEMA.has(n)) continue
+    const k = claveTalle(n)
+    if (!por.has(k)) por.set(k, [])
+    if (!por.get(k).includes(n)) por.get(k).push(n)
+  }
+  return [...por.values()].filter((g) => g.length > 1)
+}
+
+/** `mensaje_talle_doble`: el cartel que frena la subida, con la palabra de la variante. */
+export function mensajeTalleDoble(grupos, palabra = 'talle', la = 'el', o = 'o') {
+  const y = (g) => g.slice(0, -1).map((x) => `«${x}»`).join(', ') + ` y «${g[g.length - 1]}»`
+  const pal = String(palabra || 'talle').toLowerCase()
+  const cuales = grupos.map((g) => `${la} ${pal} «${g[0]}» está doble (${y(g)})`).join('; ')
+  return `No se subió el molde: ${cuales}. Es ${la} mism${o} ${pal} aunque cambien las mayúsculas: ` +
+    `dejá una sola capa por ${pal} (o cambiale el nombre a una) y volvé a subirlo.`
+}
+
+/** `_sin_talles_repetidos`: [talles sin repetir, [[el que quedó, el repetido]]]. Gana el PRIMERO del
+ *  archivo; la capa repetida no se carga como otro talle (la base no puede guardar dos talles que
+ *  sólo cambian en mayúsculas, MAPA 822). */
+export function sinTallesRepetidos(talles) {
+  const vistos = new Map(), quedan = [], rep = []
+  for (const t of talles) {
+    const k = claveTalle(t)
+    if (vistos.has(k)) { rep.push([vistos.get(k), t]); continue }
+    vistos.set(k, t)
+    quedan.push(t)
+  }
+  return [quedan, rep]
+}
+
+/** `aviso_talles_repetidos`: el texto del aviso. No frena la carga: el molde entra igual. */
+export const avisoTallesRepetidos = (rep) => rep.map(([a, b]) =>
+  `Se repite el talle «${b}» (es el mismo que «${a}»): se usó la capa «${a}» y la capa «${b}» ` +
+  'no se cargó. Si son talles distintos, cambiale el nombre a una de las dos capas.')
+
+/** `talles_repetidos`: las capas de talle descartadas por repetidas. */
+export const tallesRepetidos = (molde) => sinTallesRepetidos(tallesDePlantilla(molde, true))[1]
+
+export function tallesDePlantilla(molde, conRepetidos = false) {
   const cnt = new Map()
   for (let i = 1; i <= molde.n; i++) {
     for (const d of molde.dibujos(i)) {
@@ -256,7 +305,9 @@ export function tallesDePlantilla(molde) {
     const gen = CAPAS_GENERICAS.filter((n) => cnt.get(n))
     if (gen.length === 1) conDibujo.push(gen[0])
   }
-  return ordenarPorArchivo(molde, conDibujo)
+  // 🔴 TALLES REPETIDOS (MAPA 823, gemelo de `_talles_de_plantilla`): «2XL» y «2xl» son uno solo
+  const ord = ordenarPorArchivo(molde, conDibujo)
+  return conRepetidos ? ord : sinTallesRepetidos(ord)[0]
 }
 
 /** `_talles_con_molde`: Map(talle → Set(mesas)), en el orden en que cada talle aparece. */
@@ -409,6 +460,7 @@ function entradaRegistro(cont, mesa, ancla, piezaIdx) {
 export function altaPlantilla(molde) {
   const talles = tallesDePlantilla(molde)          // deja leídos los dibujos de todas las mesas
   const registro = new Map(), problemas = [], advertencias = []
+  advertencias.push(...avisoTallesRepetidos(tallesRepetidos(molde)))   // no frena: entra igual (MAPA 823)
   const mesasPorPieza = new Map()                  // pieza → Set(mesas)
   if (!talles.length) {
     problemas.push('No se encontró ninguna capa de talle. Cada talle debe ser una capa con su ' +
@@ -823,6 +875,7 @@ export function altaPlantillaManual(molde, asignaciones, mesa, talleRef, indices
 
   const tallesMesas = tallesConMolde(molde)
   const registro = new Map(), problemas = [], advertencias = []
+  advertencias.push(...avisoTallesRepetidos(tallesRepetidos(molde)))   // MAPA 823
   let sobrantesPorTalle = new Map()
   const pzsTalle = new Map(), sobraTalle = new Map()
   const excl = new Set((excluirTalles || []).map((t) => String(t)))

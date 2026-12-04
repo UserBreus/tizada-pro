@@ -29,6 +29,9 @@ os.environ["TIZADA_DATOS"] = _TMP
 os.environ["TIZADA_ENTRADA"] = os.path.join(_TMP, "entrada")
 os.environ["TIZADA_TRABAJOS"] = os.path.join(_TMP, "trabajos")
 os.environ["TIZADA_DB_SERVER"] = r"localhost\NO_EXISTE_ES_UNA_PRUEBA"
+# el gemelo de Python: con «el servidor no calcula» prendido en el catálogo la ruta pedía el cálculo
+# al navegador (`_FaltaCalculo: talles_de_plantilla`) y el contrato reventaba (visto en MAPA 823)
+os.environ["TIZADA_SOLO_NAVEGADOR"] = "0"
 
 _falso_db = types.ModuleType("db")
 _falso_db.__getattr__ = lambda n: (lambda *a, **k: (_ for _ in ()).throw(

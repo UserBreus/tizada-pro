@@ -13,6 +13,18 @@ Si una actualización no trae nada para su sistema, igual tiene su entrada dicie
 
 ---
 
+## 04/12/2026 · talles con distinta mayúscula («2XL» y «2xl») = el mismo talle
+
+**¿Hay que cambiar algo en su sistema? No.** La API de pedidos no sube moldes: nada de lo que mandan ni de lo que
+reciben cambió.
+
+- **Contesta distinto (sólo en TIZADA PRO, al subir un molde):** un molde con dos capas que son el mismo talle
+  escrito distinto («2XL» y «2xl») ya no entra: se rechaza con «No se subió el molde: el talle «2XL» está doble
+  («2XL» y «2xl»)…». Al nombrar piezas ya no sale «la base de datos rechazó el dato (ya existe uno igual)».
+- Como un talle «2XL» y otro «2xl» ya no pueden convivir en un molde, el talle de sus filas se sigue leyendo igual
+  que antes (sin distinguir mayúsculas).
+- Nada cambió de nombre ni se sacó.
+
 ## 23/11/2026 · el talle de cada mesa también con `una_por_fila`
 
 **¿Hay que cambiar algo en su sistema? Sólo si leen el nombre del archivo por posición.** El « - xN» sigue al final.

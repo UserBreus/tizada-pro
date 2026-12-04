@@ -14,7 +14,7 @@
 // y el servidor la guarda al lado (`plantilla.v<N>.ai`), como siempre.
 import { guardarPdf } from '../pdf/guardar.js'
 import { tallesDePlantilla, ordenCapasArchivo, extraerPiezasMesa, detectarPiezas, featsConts, empOffsets, empFijos,
-  aplicarFijos, emparejarPorForma, mapaIndices, CAPAS_SISTEMA } from './caminoA.js'
+  aplicarFijos, emparejarPorForma, mapaIndices, CAPAS_SISTEMA, tallesDobles } from './caminoA.js'
 import { contornoDeDrawing, geometriaPagina, CM } from './contornos.js'
 import { dibujosDePagina } from '../pdf/dibujos.js'
 import { instrucciones, escribir, contenidoCrudo } from '../pdf/contenido.js'
@@ -79,13 +79,18 @@ export function renombrarCapas(mupdf, bytes, mapa) {
     if (nulo(ocp)) throw new Error('el molde no tiene capas: no se pueden nombrar las variantes')
     const og = ocp.get('OCGs')
     let n = 0
+    const finales = []
     for (let i = 0; i < (nulo(og) ? 0 : og.length); i++) {
       const o = og.get(i)
       let nom = ''
       try { nom = o.get('Name').asString() } catch { nom = '' }
       if (Object.prototype.hasOwnProperty.call(m, nom)) { o.put('Name', doc.newString(m[nom])); n++ }
+      finales.push(Object.prototype.hasOwnProperty.call(m, nom) ? m[nom] : nom)
     }
     if (!n) throw new Error('ninguna de esas capas existe en el molde')
+    // 🔴 TALLE DOBLE (MAPA 824, gemelo de `renombrar_capas`): contra TODAS las capas, ya renombradas
+    const dob = tallesDobles(finales)
+    if (dob.length) throw new Error(`${dob[0].map((x) => `«${x}»`).join(' y ')} son la misma variante (no cuentan las mayúsculas): cada una tiene que tener un nombre distinto`)
     return { bytes: guardarPdf(doc, 'compress'), n }
   } finally { doc.destroy() }
 }
@@ -273,6 +278,9 @@ export function separarPorPiezas(mupdf, bytes, molde, asignaciones) {
   const asig = new Map()
   for (const [k, v] of Object.entries(asignaciones || {})) if (String(v || '').trim()) asig.set(Math.trunc(Number(k)), String(v).trim())
   if (!asig.size) throw new Error('no hay ninguna pieza asignada a una variante')
+  // 🔴 TALLE DOBLE (MAPA 824, gemelo de `separar_por_piezas`): «2XL» y «2xl» = dos capas del mismo talle
+  const dob = tallesDobles([...asig.values()])
+  if (dob.length) throw new Error(`${dob[0].map((x) => `«${x}»`).join(' y ')} son la misma variante (no cuentan las mayúsculas): escribila igual en todas sus piezas`)
   const { mesa, capa: capaOrigen, piezas } = piezasParaAsignar(molde)
   const fuera = [...asig.keys()].filter((i) => i < 0 || i >= piezas.length).sort((a, b) => a - b)
   if (fuera.length) throw new Error(`hay piezas que no existen en el molde: [${fuera.join(', ')}]`)

@@ -129,9 +129,10 @@ def renombrar_capas(path_plantilla, mapa):
     mapa = {str(k): str(v).strip() for k, v in (mapa or {}).items() if str(v or "").strip()}
     if not mapa:
         raise ValueError("no hay nombres para aplicar")
-    nuevos = [v for v in mapa.values()]
+    nuevos = list(mapa.values())
     if len(set(nuevos)) != len(nuevos):
         raise ValueError("hay dos variantes con el mismo nombre: cada una tiene que ser única")
+    from motor_pedido import talles_dobles
 
     vigente = ruta_vigente(path_plantilla)
     destino = _ver_path(path_plantilla, _ver_actual(path_plantilla) + 1)
@@ -141,13 +142,21 @@ def renombrar_capas(path_plantilla, mapa):
         ocp = pdf.Root.get("/OCProperties")
         if ocp is None:
             raise ValueError("el molde no tiene capas: no se pueden nombrar las variantes")
+        finales = []
         for o in (ocp.get("/OCGs") or []):
             nom = str(o.get("/Name") or "")
             if nom in mapa:
                 o["/Name"] = pikepdf.String(mapa[nom])
                 n += 1
+            finales.append(str(o.get("/Name") or ""))
         if not n:
             raise ValueError("ninguna de esas capas existe en el molde")
+        # 🔴 TALLE DOBLE (MAPA 824): con los nombres YA puestos, contra TODAS las capas (también las
+        # que no se renombran: «M» → «2xl» con una «2XL» al lado). No se guarda nada.
+        _dob = talles_dobles(finales)
+        if _dob:
+            raise ValueError(f"{' y '.join('«' + x + '»' for x in _dob[0])} son la misma variante (no cuentan "
+                             f"las mayúsculas): cada una tiene que tener un nombre distinto")
         pdf.save(destino)
     finally:
         pdf.close()
@@ -279,6 +288,13 @@ def separar_por_piezas(path_plantilla, asignaciones):
     asig = {int(k): str(v).strip() for k, v in (asignaciones or {}).items() if str(v or "").strip()}
     if not asig:
         raise ValueError("no hay ninguna pieza asignada a una variante")
+    # 🔴 TALLE DOBLE (MAPA 824): «2XL» en unas piezas y «2xl» en otras saldrían dos capas del mismo
+    # talle — no se hace: que lo escriba igual.
+    from motor_pedido import talles_dobles
+    _dob = talles_dobles(list(asig.values()))
+    if _dob:
+        raise ValueError(f"{' y '.join('«' + x + '»' for x in _dob[0])} son la misma variante (no cuentan "
+                         f"las mayúsculas): escribila igual en todas sus piezas")
     mesa, capa_origen, piezas = piezas_para_asignar(path_plantilla)
     fuera = [i for i in asig if i < 0 or i >= len(piezas)]
     if fuera:

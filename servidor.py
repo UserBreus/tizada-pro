@@ -3956,6 +3956,30 @@ def _procesar_molde_subido(_PID, _ARCH, _PIDE_B, tmp, destino, dxf_resumen,
         _pasos.append(f"{nombre_paso} {_ahora - _t_paso[0]:.1f}")
         _t_paso[0] = _ahora
     _paso("recibir y esperar lugar")
+    # 🔴 TALLE DOBLE = EL MOLDE NO ENTRA (regla del usuario 2026-12-03, MAPA 824): «2XL» y «2xl» son el
+    # mismo talle. La pantalla ya lo corta antes de subir (`prepararEnDosTiempos`); esto es para
+    # cualquier otro cliente. Sólo lee los NOMBRES de las capas (sirve también sobre la cáscara del
+    # molde en la PC) y va ANTES de guardar nada: el molde que había queda intacto.
+    try:
+        import pymupdf as _fz
+        import piezas_con_diseno as _PDc
+        _dd = _fz.open(tmp)
+        try:
+            _dobles = MP.talles_dobles(_PDc.talles_del_molde(_dd))
+        finally:
+            _dd.close()
+    except Exception as e:
+        print(f"[subir_plantilla] no se pudieron leer las capas para ver talles dobles: {e}")
+        _dobles = []
+    if _dobles:
+        _descartar_tmp(tmp)
+        if paquete:
+            try:
+                os.remove(paquete)
+            except OSError:
+                pass
+        _tv = _termino_de(_PID)
+        return None, (MP.mensaje_talle_doble(_dobles, _tv["t"] or "talle", _tv["la"], _tv["o"]), 422)
     if paquete:
         # El navegador ya lo preparó entero: acá sólo se valida y se guarda (ver arriba).
         try:
