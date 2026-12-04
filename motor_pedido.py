@@ -589,6 +589,18 @@ def talles_dobles(nombres):
     return [g for g in por.values() if len(g) > 1]
 
 
+def talles_para_ver(nombres):
+    """TODOS los talles del archivo, en su orden, para mostrarlos en la ventana del talle doble (MAPA 827:
+    «que muestre todos los talles que hay y marque en rojo los duplicados»). Mismo criterio que
+    `talles_dobles`: sin capas de sistema, y el nombre idéntico repetido (Corel) una sola vez; las dos
+    grafías de un talle doble quedan las dos. Gemelo: `tallesParaVer` (molde/caminoA.js)."""
+    out = []
+    for n in nombres or []:
+        if n and n not in CAPAS_SISTEMA and n not in out:
+            out.append(n)
+    return out
+
+
 def mensaje_talle_doble(grupos, palabra="talle", la="el", o="o"):
     """El cartel que frena la subida (gemelo `mensajeTalleDoble`), con la palabra de la variante."""
     def _y(g):

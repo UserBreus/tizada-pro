@@ -130,6 +130,7 @@ export async function prepararEnDosTiempos(archivo, { onA = null, onB = null, so
         const v = variante || {}
         const e = new Error(CA.mensajeTalleDoble(dobles, v.palabra || 'talle', v.la || 'el', v.o || 'o'))
         e.talleDoble = dobles
+        e.tallesMolde = CA.tallesParaVer(info.talles || [])   // la ventana los muestra todos, los dobles en rojo (MAPA 827)
         throw e
       }
     }

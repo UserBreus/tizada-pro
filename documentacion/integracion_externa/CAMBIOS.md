@@ -13,6 +13,12 @@ Si una actualización no trae nada para su sistema, igual tiene su entrada dicie
 
 ---
 
+## 04/12/2026 · la ventana del talle doble (sólo pantalla)
+
+**¿Hay que cambiar algo en su sistema? No.** Es sólo la pantalla de TIZADA PRO al subir un molde: el rechazo de un
+talle doble ahora es una ventana con todos los talles del archivo (los dobles en rojo), «Cerrar» y «Subir otro molde».
+La API de pedidos no cambió: nada cambió de nombre, nada se sacó y contesta igual.
+
 ## 04/12/2026 · talles con distinta mayúscula («2XL» y «2xl») = el mismo talle
 
 **¿Hay que cambiar algo en su sistema? No.** La API de pedidos no sube moldes: nada de lo que mandan ni de lo que

@@ -5504,6 +5504,24 @@ function MapeadorArteVisual({ piezasTitulo = 'Piezas a imprimir', railTelas = fa
 
 // Modal reusable (diálogo centrado con fondo): los formularios de crear/editar van
 // acá, NO metidos dentro de la lista. Cierra con ×, Escape o clic fuera.
+// ¿El molde se rechazó por un TALLE DOBLE («2XL» y «2xl», MAPA 824)? Lo marca el navegador (`e.talleDoble`,
+// `prepararEnDosTiempos`); si lo frenó el SERVIDOR (422) llega sólo el texto, que sale del mismo
+// `mensaje_talle_doble` ↔ `mensajeTalleDoble` y siempre dice «está doble («…» y «…»)».
+const esTalleDoble = (e) => !!(e && (e.talleDoble || /está doble \(«/.test(String(e.message || ''))));
+// Lo que dibuja la ventana (MAPA 827): `talles` = TODOS los del archivo en su orden, `dobles` = los grupos
+// («2XL» y «2xl»). Si sólo llegó el texto (un servidor viejo), los grupos salen del texto y se muestran ésos.
+const itemTalleDoble = (e, nombre = '') => {
+  let dobles = Array.isArray(e && e.talleDoble) ? e.talleDoble : [];
+  if (!dobles.length) {
+    for (const m of String((e && e.message) || '').matchAll(/está doble \(([^)]*)\)/g)) {
+      const g = [...m[1].matchAll(/«([^»]*)»/g)].map(x => x[1]);
+      if (g.length > 1) dobles.push(g);
+    }
+  }
+  const talles = (e && Array.isArray(e.tallesMolde) && e.tallesMolde.length) ? e.tallesMolde : dobles.flat();
+  return { nombre, talles, dobles };
+};
+
 function Modal({ open, onClose, titulo, subtitulo, children, maxWidth = 640, centrado = false }) {
   useEffect(() => {
     if (!open) return;
@@ -5728,7 +5746,13 @@ async function esperarMoldeLeido(resp, onProgreso) {
     if (!r.ok) throw new Error(d.error || 'No se pudo seguir el guardado del molde.');
     if (onProgreso && d.progreso) onProgreso(d.progreso);
     if (d.estado === 'listo') return d.resultado || {};
-    if (d.estado === 'error') throw new Error(d.error || 'No se pudo procesar el molde');
+    if (d.estado === 'error') {
+      const e = new Error(d.error || 'No se pudo procesar el molde');
+      // talle doble frenado por el SERVIDOR: trae los talles para la ventana, igual que el del navegador (MAPA 827)
+      const det = d.resultado && typeof d.resultado === 'object' ? d.resultado : null;
+      if (det && det.talle_doble) { e.talleDoble = det.talle_doble; e.tallesMolde = det.talles || []; }
+      throw e;
+    }
     if (d.estado === 'cancelado') throw new Error('La lectura del molde se canceló');
   }
 }
@@ -8536,6 +8560,10 @@ export default function App() {
   const [nuevoDisenoNombre, setNuevoDisenoNombre] = useState(''); // input para escribir un diseño nuevo
 
   // Modales y Formularios
+  // TALLE DOBLE AL SUBIR UN MOLDE (MAPA 826, pedido del usuario): no es un aviso que se va solo sino una
+  // ventana con «Cerrar» (quedás donde estabas: el molde nuevo vacío, listo para subir) y «Subir otro
+  // molde» (abre el selector y hace la MISMA subida). `{ items: [itemTalleDoble(err, nombre)…], subirOtro: fn }` (MAPA 827: tarjetas con todos los talles).
+  const [talleDoble, setTalleDoble] = useState(null);
   const [creandoProducto, setCreandoProducto] = useState(false);
   const [nuevoProductoNombre, setNuevoProductoNombre] = useState('');
   // MOLDE A MEDIDA (MAPA 623): qué se crea en «Crear Nuevo Molde» — con archivo, o a medida
@@ -10816,7 +10844,9 @@ export default function App() {
       if (type === 'plantilla') { invalidarNido(); setSembrarGen(v => v + 1); }   // registro nuevo
     } catch (err) {
       _cancelarPaginas(preparado);
-      showError(err.message);
+      // talle doble: la ventana con «Subir otro molde» = este mismo selector (MAPA 826)
+      if (type === 'plantilla' && esTalleDoble(err)) setTalleDoble({ items: [itemTalleDoble(err)], subirOtro: () => fileInputPlantillaRef.current?.click() });
+      else showError(err.message);
     } finally {
       setProcesando(null);
     }
@@ -10880,7 +10910,10 @@ export default function App() {
       avisarAltaMolde(d2);
     } catch (err) {
       _cancelarPaginas(preparado);
-      showError(err.message);
+      // talle doble: al cerrar quedás en la configuración del artículo (se abre abajo, vacío como recién
+      // creado) y «Subir otro molde» es su mismo selector (MAPA 826)
+      if (esTalleDoble(err)) setTalleDoble({ items: [itemTalleDoble(err)], subirOtro: () => fileInputPlantillaRef.current?.click() });
+      else showError(err.message);
     } finally {
       setSubirMoldeBusy(false);
       setProcesando(null);
@@ -17073,6 +17106,7 @@ export default function App() {
     const files = [...(fileList || [])].filter(f => /\.(ai|pdf)$/i.test(f.name || ''));
     if (!files.length) { showError('Elegí archivos .ai o .pdf.'); return; }
     setSubirMoldeBusy(true);
+    const _dobles = [];             // los que no entraron por un talle doble: van juntos en UNA ventana (MAPA 826)
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       let preparado = null;          // lo que preparó esta computadora (fase A lista, fase B en camino)
@@ -17129,13 +17163,16 @@ export default function App() {
         if (preparado && !preparado.caminoA) _seguirPaginas(preparado.clave, d.id, preparado.prep);
       } catch (err) {
         _cancelarPaginas(preparado);
-        showError(`«${nombre}»: ${err.message}`);
+        if (esTalleDoble(err)) _dobles.push(itemTalleDoble(err, nombre));
+        else showError(`«${nombre}»: ${err.message}`);
       } finally {
         clearInterval(reloj);
       }
     }
     setSubirBFase(null);
     setSubirMoldeBusy(false);
+    // «Subir otro molde» = la misma zona de archivos del pedido (los que sí entraron ya quedaron cargados)
+    if (_dobles.length) setTalleDoble({ items: _dobles, subirOtro: () => fileInputMoldeBRef.current?.click() });
     await fetchProductos();
     setMoldeReload(v => v + 1);
     invalidarNido(); setSembrarGen(v => v + 1);
@@ -17586,7 +17623,13 @@ export default function App() {
       toggleMoldeEnDiseno(pid);          // queda ELEGIDO en el diseño activo: ya es parte del pedido
     } catch (err) {
       _cancelarPaginas(preparado);
-      showError(err.message);
+      // talle doble (MAPA 826): «Subir otro molde» vuelve a abrir ESTA ventana con el mismo nombre y el
+      // selector de archivo; al cerrar quedás en el pedido como estabas (no se creó nada)
+      if (esTalleDoble(err)) setTalleDoble({ items: [itemTalleDoble(err)], subirOtro: () => {
+        setSubirMoldeConDiseno(true); setSubirMoldeNombre(nombre); setSubirMoldeFile(null); setSubirMoldeOpen(true);
+        setTimeout(() => fileInputMiMoldeRef.current?.click(), 60);   // cuando la ventana ya está montada
+      } });
+      else showError(err.message);
     } finally {
       clearInterval(reloj);
       setSubirBFase(null);
@@ -24818,7 +24861,9 @@ export default function App() {
                               type="file"
                               ref={fileInputPlantillaRef}
                               accept=".ai,.pdf,.dxf"
-                              onChange={(e) => handleUploadFile('plantilla', e.target.files[0])}
+                              // se vacía al elegir: si el molde se rechazó (talle doble, MAPA 825) y se corrige
+                              // el MISMO archivo, el navegador no avisa un cambio si el valor quedó igual
+                              onChange={(e) => { const f = e.target.files[0]; e.target.value = ''; if (f) handleUploadFile('plantilla', f); }}
                               hidden
                             />
                           </div>
@@ -29555,6 +29600,78 @@ export default function App() {
           </div>
         </div>
       </Modal>
+
+      {/* TALLE DOBLE (MAPA 826-827, pedido del usuario): el molde no entró. No se va solo: «Cerrar» te deja donde
+          estabas (un molde nuevo queda vacío, como recién creado) y «Subir otro molde» hace la misma subida.
+          VISUAL (827: «un gran texto en rojo, engorroso»): una tarjeta con TODOS los talles del archivo como en el
+          selector de talles (`VariantesPicker`), los dobles en rojo, y otra con los pasos para arreglarlo. */}
+      {(() => {
+        const gV = generoTerm(term.variante);
+        const pal = term.variante.toLowerCase();
+        const items = (talleDoble && talleDoble.items) || [];
+        const ej = (items.find(it => it.dobles.length) || {}).dobles?.[0] || ['2XL', '2xl'];
+        const chip = (t, rojo) => (
+          <span key={t} title={rojo ? `Está doble: es ${gV.la} mism${gV.o} ${pal} escrit${gV.o} distinto` : undefined}
+            style={{ padding: '8px 13px', borderRadius: 9, fontSize: 13, fontWeight: 700, userSelect: 'none', display: 'inline-flex', alignItems: 'center', gap: 6,
+              border: '1px solid ' + (rojo ? 'var(--error)' : 'var(--border-light)'),
+              background: rojo ? 'var(--error-bg)' : 'rgba(255,255,255,0.03)',
+              color: rojo ? 'var(--error)' : 'var(--text-secondary)' }}>
+            {t}{rojo && <span style={{ fontSize: 10, fontWeight: 800, opacity: 0.85 }}>×2</span>}
+          </span>
+        );
+        const tarjeta = { borderRadius: 12, border: '1px solid var(--border-light)', background: 'rgba(255,255,255,0.025)', padding: '14px 16px' };
+        const rotulo = { fontSize: 10.5, fontWeight: 800, letterSpacing: 0.6, textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: 10 };
+        return (
+          <Modal open={!!talleDoble} onClose={() => setTalleDoble(null)} centrado maxWidth={540}
+            titulo="No se subió el molde"
+            subtitulo={`Tiene ${gV.un} ${pal} escrit${gV.o} de dos formas`}>
+            <div data-tour="talle-doble" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {items.map((it, i) => {
+                const rojos = new Set(it.dobles.flat());
+                return (
+                  <div key={i} style={tarjeta}>
+                    {it.nombre && <div style={{ fontSize: 13, fontWeight: 800, marginBottom: 10 }}>{it.nombre}</div>}
+                    <div style={rotulo}>{gV.los.charAt(0).toUpperCase() + gV.los.slice(1)} {gV.pl} del archivo</div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                      {it.talles.map(t => chip(t, rojos.has(t)))}
+                    </div>
+                    {it.dobles.map((g, k) => (
+                      <div key={k} style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        <Icon name="alert" style={{ width: 14, height: 14, color: 'var(--error)', flexShrink: 0 }} />
+                        <span>{g.map((x, j) => <React.Fragment key={x}>{j > 0 && (j === g.length - 1 ? ' y ' : ', ')}<b style={{ color: 'var(--error)' }}>{x}</b></React.Fragment>)} son {gV.la} mism{gV.o} {pal}</span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+              <div style={tarjeta}>
+                <div style={rotulo}>Cómo arreglarlo</div>
+                {[
+                  'Abrí el archivo en Illustrator o CorelDRAW.',
+                  `Dejá una sola capa por ${pal}, o cambiale el nombre a una.`,
+                  'Tocá «Subir otro molde».',
+                ].map((t, i) => (
+                  <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, padding: '4px 0' }}>
+                    <span style={{ width: 22, height: 22, borderRadius: 999, flexShrink: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                      fontSize: 11.5, fontWeight: 800, background: 'rgba(0,243,255,0.12)', border: '1px solid var(--accent)', color: 'var(--accent)' }}>{i + 1}</span>
+                    <span>{t}</span>
+                  </div>
+                ))}
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 8 }}>
+                  Las mayúsculas no cuentan: «{ej[0]}» y «{ej[1]}» son {gV.la} mism{gV.o} {pal}.
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 4 }}>
+                <button type="button" className="btn ghost" onClick={() => setTalleDoble(null)}>Cerrar</button>
+                <button type="button" className="btn primary" data-tour="talle-doble-subir"
+                  onClick={() => { const f = talleDoble?.subirOtro; setTalleDoble(null); if (f) f(); }}>
+                  <Icon name="upload" style={{ width: 14, height: 14, marginRight: 6 }} /> Subir otro molde
+                </button>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
 
       {/* --- MODAL 1: Crear nuevo producto --- */}
       {/* CONFIRMAR — reemplaza `confirm()` del navegador (ver `abrirConfirmar`). Va acá, al final

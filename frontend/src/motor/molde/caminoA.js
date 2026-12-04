@@ -254,6 +254,16 @@ export function tallesDobles(nombres) {
   return [...por.values()].filter((g) => g.length > 1)
 }
 
+/** `talles_para_ver`: TODOS los talles del archivo, en su orden, para la ventana del talle doble
+ *  (MAPA 827). Sin capas de sistema y el nombre idéntico repetido (Corel) una sola vez. */
+export function tallesParaVer(nombres) {
+  const out = []
+  for (const n of nombres || []) {
+    if (n && !CAPAS_SISTEMA.has(n) && !out.includes(n)) out.push(n)
+  }
+  return out
+}
+
 /** `mensaje_talle_doble`: el cartel que frena la subida, con la palabra de la variante. */
 export function mensajeTalleDoble(grupos, palabra = 'talle', la = 'el', o = 'o') {
   const y = (g) => g.slice(0, -1).map((x) => `«${x}»`).join(', ') + ` y «${g[g.length - 1]}»`

@@ -3965,12 +3965,13 @@ def _procesar_molde_subido(_PID, _ARCH, _PIDE_B, tmp, destino, dxf_resumen,
         import piezas_con_diseno as _PDc
         _dd = _fz.open(tmp)
         try:
-            _dobles = MP.talles_dobles(_PDc.talles_del_molde(_dd))
+            _capas = _PDc.talles_del_molde(_dd)
+            _dobles = MP.talles_dobles(_capas)
         finally:
             _dd.close()
     except Exception as e:
         print(f"[subir_plantilla] no se pudieron leer las capas para ver talles dobles: {e}")
-        _dobles = []
+        _capas, _dobles = [], []
     if _dobles:
         _descartar_tmp(tmp)
         if paquete:
@@ -3979,7 +3980,10 @@ def _procesar_molde_subido(_PID, _ARCH, _PIDE_B, tmp, destino, dxf_resumen,
             except OSError:
                 pass
         _tv = _termino_de(_PID)
-        return None, (MP.mensaje_talle_doble(_dobles, _tv["t"] or "talle", _tv["la"], _tv["o"]), 422)
+        # 3er elemento: lo que la ventana del talle doble dibuja (todos los talles, los dobles en rojo,
+        # MAPA 827); viaja en el `resultado` del trabajo
+        return None, (MP.mensaje_talle_doble(_dobles, _tv["t"] or "talle", _tv["la"], _tv["o"]), 422,
+                      {"talle_doble": _dobles, "talles": MP.talles_para_ver(_capas)})
     if paquete:
         # El navegador ya lo preparó entero: acá sólo se valida y se guarda (ver arriba).
         try:
@@ -4419,7 +4423,9 @@ def subir_plantilla():
             finally:
                 sem.release()
             if err:
-                _tocar_trabajo(tid, estado="error", error=err[0])
+                # un error con detalle (talle doble, MAPA 827) lo lleva en `resultado` (va a la base como JSON)
+                _tocar_trabajo(tid, estado="error", error=err[0],
+                               **({"resultado": err[2]} if len(err) > 2 else {}))
             else:
                 _tocar_trabajo(tid, estado="listo", resultado=res, progreso="")
         except Exception as e:

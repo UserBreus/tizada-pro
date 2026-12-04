@@ -85,6 +85,8 @@ try:
        f"grupos dobles: {MP.talles_dobles(['S', '2XL', 'M', '2xl', 'm'])}")
     ok(MP.talles_dobles(["M", "M", "L"]) == [], "la MISMA capa repetida (Corel, una por página) no es doble")
     ok(MP.talles_dobles(["Capa 1", "capa 1"]) == [], "«Capa 1» es de sistema: no cuenta como talle")
+    _ver = MP.talles_para_ver(["S", "Capa 1", "2XL", "M", "M", "2xl"])
+    ok(_ver == ["S", "2XL", "M", "2xl"], f"la ventana muestra TODOS los talles en orden, sin sistema ni repetidos idénticos (MAPA 827): {_ver}")
 
     print("\n2) El cartel")
     m1 = MP.mensaje_talle_doble([["2XL", "2xl"]])
@@ -105,6 +107,8 @@ try:
                                         False, "", 0.0, paquete=paq)
     ok(res is None and err and err[1] == 422, f"contesta 422: {err}")
     ok(err and "«2XL» está doble («2XL» y «2xl»)" in err[0], f"y dice cuál y cómo: {err and err[0]}")
+    ok(err and len(err) > 2 and err[2] == {"talle_doble": [["2XL", "2xl"]], "talles": ["2XL", "M", "2xl"]},
+       f"y manda lo que dibuja la ventana: todos los talles y los dobles (MAPA 827): {err and err[2:]}")
     ok(not os.path.exists(tmp) and not os.path.exists(paq) and not os.path.exists(destino),
        "no quedó nada: ni el temporal, ni el paquete, ni un molde nuevo")
     import piezas_con_diseno as PD
@@ -162,9 +166,10 @@ try:
     js = os.path.join(TMP, "t.mjs")
     url = "file:///" + os.path.join(AQUI, "frontend", "src", "motor", "molde", "caminoA.js").replace("\\", "/")
     with open(js, "w", encoding="utf-8") as fh:
-        fh.write(f"""import {{ claveTalle, tallesDobles, mensajeTalleDoble }} from '{url}'
+        fh.write(f"""import {{ claveTalle, tallesDobles, tallesParaVer, mensajeTalleDoble }} from '{url}'
 console.log(JSON.stringify({{
   igual: new Set(['2XL','2xl','2Xl','2xL',' 2xl '].map(claveTalle)).size,
+  ver: tallesParaVer(['S', 'Capa 1', '2XL', 'M', 'M', '2xl']),
   g: tallesDobles(['S', '2XL', 'M', '2xl', 'm']), corel: tallesDobles(['M', 'M', 'L']), sis: tallesDobles(['Capa 1', 'capa 1']),
   m1: mensajeTalleDoble([['2XL', '2xl']]), m2: mensajeTalleDoble([['2XL', '2xl'], ['M', 'm']], 'Talla', 'la', 'a') }}))
 """)
@@ -174,6 +179,7 @@ console.log(JSON.stringify({{
     else:
         j = json.loads(out.stdout.strip().splitlines()[-1])
         ok(j["igual"] == 1, "claveTalle: las cinco grafías son una")
+        ok(j["ver"] == MP.talles_para_ver(["S", "Capa 1", "2XL", "M", "M", "2xl"]), f"tallesParaVer = talles_para_ver: {j['ver']}")
         ok(j["g"] == MP.talles_dobles(["S", "2XL", "M", "2xl", "m"]) and j["corel"] == [] and j["sis"] == [],
            f"tallesDobles = talles_dobles: {j['g']}")
         ok(j["m1"] == MP.mensaje_talle_doble([["2XL", "2xl"]])
