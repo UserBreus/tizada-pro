@@ -2515,13 +2515,24 @@ def _pasadas_personalizable(path_arte):
         _gstack = []
 
         _acum, _pl = "", []      # texto y pasadas de la capa que se está recorriendo
+        # DÓNDE empieza cada pasada. La apariencia «sombra dura / relieve» de Illustrator es el
+        # MISMO texto dibujado dos veces con un `Td` en el medio: si no se guarda ese corrimiento,
+        # el motor pinta las dos en el mismo lugar y la de arriba TAPA a la de abajo (la sombra
+        # desaparece y el texto sale de un solo color). Se anota el origen del primer glifo de cada
+        # pasada y al cerrar la capa se pasa a FRACCIÓN DEL TAMAÑO (em), así escala con el texto.
+        _org = []
+        tm = tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        tl = 0.0
 
         def _add(pasada):
             # Un texto se dibuja glifo a glifo (6 `Tj`/`S` seguidos = UNA capa, no seis): las
             # pasadas consecutivas idénticas son la misma capa de la apariencia.
+            # OJO: el desplazamiento NO entra en la comparación —dentro de una misma pasada cada
+            # glifo avanza— así que se guarda aparte, en `_org`, y sólo para la pasada que entra.
             if _pl and _pl[-1] == pasada:
                 return
             _pl.append(pasada)
+            _org.append((tm[4], tm[5], (tm[0] ** 2 + tm[1] ** 2) ** 0.5 or 1.0))
 
         for inst in insts:
             op = str(inst.operator)
@@ -2532,6 +2543,28 @@ def _pasadas_personalizable(path_arte):
                 continue
             if op == "Tr":
                 tr = _tr_de(inst, tr); continue
+            if op == "BT":
+                tm = tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]; continue
+            if op in ("Tm", "Td", "TD", "T*", "TL"):
+                # Matriz de texto, para saber dónde arranca cada pasada (ver `_add`).
+                try:
+                    if op == "Tm":
+                        tlm = [float(x) for x in inst.operands]; tm = list(tlm)
+                    elif op == "TL":
+                        tl = float(inst.operands[0])
+                    else:
+                        if op == "T*":
+                            tx, ty = 0.0, -tl
+                        else:
+                            tx, ty = float(inst.operands[0]), float(inst.operands[1])
+                            if op == "TD":
+                                tl = -ty
+                        a_, b_, c_, d_, e_, f_ = tlm
+                        tlm = [a_, b_, c_, d_, tx * a_ + ty * c_ + e_, tx * b_ + ty * d_ + f_]
+                        tm = list(tlm)
+                except Exception:
+                    pass
+                continue
             if op == "cs":
                 fcs_n = _n_de_cs(str(inst.operands[0])) if inst.operands else None
             elif op == "CS":
@@ -2572,7 +2605,7 @@ def _pasadas_personalizable(path_arte):
                         # contorno UNA vez, en la capa del nombre, y el número los reusa (sus `S` no
                         # vuelven a poner `K`/`w`). Con el borrado esos `S` no tenían color y el número
                         # quedaba con la pila sólo de relleno. `q`/`Q` ya lleva el estado real.
-                        _acum, _pl = "", []      # arranca la capa
+                        _acum, _pl, _org = "", [], []      # arranca la capa
                         _capa = next((n for n in _nombres if n not in CAPAS_GRAFICAS), "")
                     dentro += 1; continue
                 elif dentro:
@@ -2588,11 +2621,21 @@ def _pasadas_personalizable(path_arte):
                     # La clave es el texto acumulado; si el arte lo dibuja 2 veces queda
                     # "nombrenombre", y `_match_texto` igual lo encuentra (matchea por contención).
                     t = _norm_nombre(_acum)
+                    if _pl and _org and len(_org) == len(_pl):
+                        # Corrimiento de cada capa respecto de la primera, en fracción del tamaño
+                        # (el `Td` de Illustrator ya viene así: su `Tf` es 1 y la escala va en `Tm`).
+                        x0_, y0_, esc = _org[0]
+                        for _i, _pp in enumerate(_pl):
+                            _ddx = (_org[_i][0] - x0_) / esc
+                            _ddy = (_org[_i][1] - y0_) / esc
+                            if abs(_ddx) > 0.002 or abs(_ddy) > 0.002:
+                                _pp["dx"] = round(_ddx, 5)
+                                _pp["dy"] = round(_ddy, 5)
                     if t and _pl:
                         per.setdefault(t, list(_pl))
                     if _capa and _pl:    # también por capa (fuente CID: el texto no es clave)
                         per.setdefault(_CLAVE_CAPA + _capa, list(_pl))
-                    _acum, _pl = "", []
+                    _acum, _pl, _org = "", [], []
                 continue
             if not dentro:
                 continue
@@ -2774,7 +2817,7 @@ def extraer_personalizacion(path_arte, campos=None):
 # El nombre del memo en disco de la personalización: lo usan ESTE módulo y `servidor.py` (`_arte_calc`).
 # Va por archivo, no por versión del código: si cambia lo que devuelve, cambia el nombre. Hasta el
 # 2026-10-06 el servidor leía «personalizacion_v2» mientras el motor escribía «_v3» (dos memos).
-MEMO_PERSONALIZACION = "personalizacion_v4"
+MEMO_PERSONALIZACION = "personalizacion_v5"   # v5: las pasadas traen el CORRIMIENTO (dx/dy) de la apariencia
 
 
 def alturas_de_pagina(page):
@@ -5985,11 +6028,15 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
                     for _p in _pas:
                         _c = _p["color"]
                         _vals = " ".join(f"{v:g}" for v in _c[1])
+                        # Cada capa de la apariencia va en SU lugar: el corrimiento viene en
+                        # fracción del tamaño, así que acompaña al texto cuando cambia de tamaño.
+                        _dx, _dy = float(_p.get("dx") or 0.0) * size, float(_p.get("dy") or 0.0) * size
+                        _cm = f"1 0 0 1 {_dx:.4f} {_dy:.4f} cm\n" if (_dx or _dy) else ""
                         if _p["t"] == "f":
-                            bloques.append(f"q {_vals} {_c[0]}\n{_ops}\nf\nQ\n")
+                            bloques.append(f"q {_cm}{_vals} {_c[0]}\n{_ops}\nf\nQ\n")
                         else:
                             _w = _p["w"] * (sp if mapeo_arte else 1.0) * _k_lim   # a la escala del texto
-                            bloques.append(f"q {_vals} {_c[0].upper()}\n{_w:.3f} w 1 j 1 J\n{_ops}\nS\nQ\n")
+                            bloques.append(f"q {_cm}{_vals} {_c[0].upper()}\n{_w:.3f} w 1 j 1 J\n{_ops}\nS\nQ\n")
                     continue
                 _tz = pl.get("trazo")
                 if _tz:                                # el placeholder tenía BORDE → se respeta

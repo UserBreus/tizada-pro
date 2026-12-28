@@ -568,10 +568,14 @@ export function estamparPieza({ base, ph, persona, talle, pieza, nro, variante =
         for (const p of pas) {
           const c = p.color
           const vals = c[1].map((v) => pyG(Number(v))).join(' ')
-          if (p.t === 'f') bloques.push(`q ${vals} ${c[0]}\n${ops}\nf\nQ\n`)
+          // Cada capa de la apariencia va en SU lugar: el corrimiento viene en fracción del tamaño,
+          // así que acompaña al texto cuando cambia de tamaño.
+          const dx = Number(p.dx || 0) * size, dy = Number(p.dy || 0) * size
+          const cm = (dx || dy) ? `1 0 0 1 ${pyFixed(dx, 4)} ${pyFixed(dy, 4)} cm\n` : ''
+          if (p.t === 'f') bloques.push(`q ${cm}${vals} ${c[0]}\n${ops}\nf\nQ\n`)
           else {
             const w = Number(p.w) * (separado ? sp : 1.0) * kLim   // a la escala del texto
-            bloques.push(`q ${vals} ${String(c[0]).toUpperCase()}\n${pyFixed(w, 3)} w 1 j 1 J\n${ops}\nS\nQ\n`)
+            bloques.push(`q ${cm}${vals} ${String(c[0]).toUpperCase()}\n${pyFixed(w, 3)} w 1 j 1 J\n${ops}\nS\nQ\n`)
           }
         }
         continue

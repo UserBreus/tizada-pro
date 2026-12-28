@@ -209,14 +209,41 @@ export function pasadasPersonalizable(doc) {
       const { insts, nCs, nombresDe } = recorrerMesa(page)
       let fcol = null, fcsN = null, scol = null, scsN = null, sw = null, tr = 0
       let dentro = 0, capa = '', acum = '', pl = []
+      // DÓNDE empieza cada pasada: la apariencia «sombra dura / relieve» de Illustrator es el mismo
+      // texto dibujado dos veces con un `Td` en el medio. Sin ese corrimiento las dos se pintan en
+      // el mismo lugar y la de arriba TAPA a la de abajo (ver `_pasadas_personalizable` en Python).
+      let org = []
+      let tm = [1, 0, 0, 1, 0, 0], tlm = [1, 0, 0, 1, 0, 0], tl = 0
       const per = new Map()
       const gstack = []
-      const add = (p) => { if (pl.length && mismaPasada(pl[pl.length - 1], p)) return; pl.push(p) }
+      // El corrimiento NO entra en la comparación (dentro de una pasada cada glifo avanza): se
+      // guarda aparte, en `org`, y sólo para la pasada que entra.
+      const add = (p) => {
+        if (pl.length && mismaPasada(pl[pl.length - 1], p)) return
+        pl.push(p)
+        org.push([tm[4], tm[5], Math.hypot(tm[0], tm[1]) || 1])
+      }
       for (const ins of insts) {
         const op = ins.op
         if (op === 'q') { gstack.push([fcol, fcsN, scol, scsN, sw, tr]); continue }
         if (op === 'Q') { if (gstack.length) [fcol, fcsN, scol, scsN, sw, tr] = gstack.pop(); continue }
         if (op === 'Tr') { tr = trDe(ins, tr); continue }
+        if (op === 'BT') { tm = [1, 0, 0, 1, 0, 0]; tlm = [1, 0, 0, 1, 0, 0]; continue }
+        if (op === 'Tm' || op === 'Td' || op === 'TD' || op === 'T*' || op === 'TL') {
+          try {
+            if (op === 'Tm') { tlm = ins.args.map((x) => floatOperando(x)); tm = [...tlm] }
+            else if (op === 'TL') tl = floatOperando(ins.args[0])
+            else {
+              let tx, ty
+              if (op === 'T*') { tx = 0; ty = -tl }
+              else { tx = floatOperando(ins.args[0]); ty = floatOperando(ins.args[1]); if (op === 'TD') tl = -ty }
+              const [a_, b_, c_, d_, e_, f_] = tlm
+              tlm = [a_, b_, c_, d_, tx * a_ + ty * c_ + e_, tx * b_ + ty * d_ + f_]
+              tm = [...tlm]
+            }
+          } catch { /* pass */ }
+          continue
+        }
         if (op === 'cs') fcsN = ins.args.length ? nCs(strOperando(ins.args[0])) : null
         else if (op === 'CS') scsN = ins.args.length ? nCs(strOperando(ins.args[0])) : null
         else if (op === 'k' || op === 'rg' || op === 'g') fcol = colorDevice(op, ins.args)
@@ -229,7 +256,7 @@ export function pasadasPersonalizable(doc) {
           const nombres = nombresDe(ins)
           if (nombres.some((x) => !CAPAS_GRAFICAS.has(x))) {
             // el trazo vigente se HEREDA, como en el PDF (ver `_pasadas_personalizable`, 2026-09-21)
-            if (dentro === 0) { acum = ''; pl = []; capa = nombres.find((x) => !CAPAS_GRAFICAS.has(x)) || '' }
+            if (dentro === 0) { acum = ''; pl = []; org = []; capa = nombres.find((x) => !CAPAS_GRAFICAS.has(x)) || '' }
             dentro += 1; continue
           } else if (dentro) dentro += 1
         } else if ((op === 'BDC' || op === 'BMC') && dentro) dentro += 1
@@ -238,9 +265,24 @@ export function pasadasPersonalizable(doc) {
           if (!dentro) {
             // AL SALIR DE LA CAPA se vuelca todo (no depende del `ET`, ver Python)
             const t = normNombre(acum)
-            if (t && pl.length && !per.has(t)) per.set(t, pl.map((p) => ({ t: p.t, color: [p.color[0], [...p.color[1]]], w: p.w })))
-            if (capa && pl.length && !per.has(CLAVE_CAPA + capa)) per.set(CLAVE_CAPA + capa, pl.map((p) => ({ t: p.t, color: [p.color[0], [...p.color[1]]], w: p.w })))
-            acum = ''; pl = []
+            // Corrimiento de cada capa respecto de la primera, en fracción del tamaño (el `Td` de
+            // Illustrator ya viene así: su `Tf` es 1 y la escala va en el `Tm`).
+            if (pl.length && org.length === pl.length) {
+              const [x0_, y0_, esc] = org[0]
+              pl.forEach((pp, k) => {
+                const ddx = (org[k][0] - x0_) / esc
+                const ddy = (org[k][1] - y0_) / esc
+                if (Math.abs(ddx) > 0.002 || Math.abs(ddy) > 0.002) { pp.dx = pyRound(ddx, 5); pp.dy = pyRound(ddy, 5) }
+              })
+            }
+            const _cp = (p) => {
+              const o = { t: p.t, color: [p.color[0], [...p.color[1]]], w: p.w }
+              if (p.dx !== undefined) { o.dx = p.dx; o.dy = p.dy }
+              return o
+            }
+            if (t && pl.length && !per.has(t)) per.set(t, pl.map(_cp))
+            if (capa && pl.length && !per.has(CLAVE_CAPA + capa)) per.set(CLAVE_CAPA + capa, pl.map(_cp))
+            acum = ''; pl = []; org = []
           }
           continue
         }
