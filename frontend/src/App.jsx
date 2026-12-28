@@ -8355,6 +8355,12 @@ function PantallaPublicacion({ volver }) {
   );
 }
 
+// El mapeo FIJO del molde se armó con otro arte: sólo valen las mesas que ESTE arte tiene (MAPA 831).
+function mapeoFijoQueEntra(det) {
+  const n = (det.mesas || []).length;
+  return Object.fromEntries(Object.entries(det.mapeo_fijo || {}).filter(([, m]) => Number(m) >= 1 && Number(m) <= n));
+}
+
 export default function App() {
   useIcc();          // los swatches CMYK de toda la app se redibujan con el color REAL del perfil
   // Versión del sistema (la que se muestra arriba, y la que se compara al publicar). Sale de
@@ -11258,7 +11264,7 @@ export default function App() {
     // molde (configurado una vez, se reusa) · 3) estimación de arranque.
     if (Object.keys(prev).length === 0) {
       if (det.mapeo_fijo && Object.keys(det.mapeo_fijo).length) {
-        Object.assign(inicial, det.mapeo_fijo);
+        Object.assign(inicial, mapeoFijoQueEntra(det));
       } else {
         det.mesas?.forEach(m => { if (m.sugerencia) inicial[m.sugerencia] = m.mesa; });
       }
@@ -13307,7 +13313,7 @@ export default function App() {
     const prev = det.mapeo || {};
     const inicial = { ...prev };
     if (Object.keys(prev).length === 0) {
-      if (det.mapeo_fijo && Object.keys(det.mapeo_fijo).length) Object.assign(inicial, det.mapeo_fijo);
+      if (det.mapeo_fijo && Object.keys(det.mapeo_fijo).length) Object.assign(inicial, mapeoFijoQueEntra(det));
       else det.mesas?.forEach(m => { if (m.sugerencia) inicial[m.sugerencia] = m.mesa; });
     }
     setMapeoValores(inicial);

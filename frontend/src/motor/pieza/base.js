@@ -230,17 +230,38 @@ function fnPdf(doc, d) {
   return doc.addObject(o)
 }
 
+/** Vuelve a escribir en `doc` lo que guardó `arbol` (gemelo de `_de_arbol`). */
+function deArbol(doc, t, extra = null) {
+  if (t === null) return doc.newNull()
+  if (typeof t === 'boolean') return doc.newBoolean(t)
+  if (typeof t === 'number') return Number.isInteger(t) ? doc.newInteger(t) : doc.newReal(t)
+  if (Array.isArray(t)) { const a = doc.newArray(); for (const x of t) a.push(deArbol(doc, x)); return a }
+  if (t.N !== undefined) return doc.newName(t.N)
+  if (t.S !== undefined) return doc.newByteString(Uint8Array.from(t.S, (c) => c.charCodeAt(0)))
+  const d = doc.newDictionary()
+  for (const [k, v] of Object.entries(t.D)) if (v !== null) d.put(k, deArbol(doc, v))
+  for (const [k, v] of Object.entries(extra || {})) d.put(k, v)
+  if (t.B !== undefined) return doc.addStream(Uint8Array.from(t.B, (c) => c.charCodeAt(0)), d)
+  return extra ? doc.addObject(d) : d
+}
+
 /**
  * Los degradados que usa el estampado de esta pieza, como diccionario `/Pattern` del documento
  * nuevo. Sin esto, el `scn /TZG…` del estampado apunta a un recurso que no existe y el nombre
  * no se dibuja (MAPA 829). Gemelo de `patterns_pdf` en motor_pedido.py.
  */
-export function patternsDeBase(doc, base) {
+function patternsDeBase(doc, base) {
   const g = (base || {})._grads
   if (!g || !Object.keys(g).length) return null
   const d = doc.newDictionary()
   for (const [nom, deg] of Object.entries(g)) {
     try {
+      if (deg.pat !== undefined) {                 // patrón copiado entero (MAPA 830)
+        const m = doc.newArray()
+        for (const x of deg.m) m.push(Number(x))
+        d.put(nom.replace(/^\//, ''), deArbol(doc, deg.pat, { Matrix: m }))
+        continue
+      }
       const cs = { 4: 'DeviceCMYK', 3: 'DeviceRGB', 1: 'DeviceGray' }[Number(deg.ncomp)]
       const sh = doc.newDictionary()
       sh.put('ShadingType', Math.trunc(deg.tipo))
@@ -270,7 +291,7 @@ export function patternsDeBase(doc, base) {
  * Las opacidades / modos de fusión que usa el estampado, como diccionario `/ExtGState`.
  * Gemelo de `extgstates_pdf` en motor_pedido.py (MAPA 829).
  */
-export function extGStatesDeBase(doc, base) {
+function extGStatesDeBase(doc, base) {
   const gg = (base || {})._gss
   if (!gg || !Object.keys(gg).length) return null
   const d = doc.newDictionary()
@@ -287,6 +308,80 @@ export function extGStatesDeBase(doc, base) {
   return d
 }
 
+/**
+ * Las SOMBRAS DIFUMINADAS del estampado: `{nombre: Form XObject}` (gemelo de `formas_pdf`, MAPA 830).
+ * Cada una es un grupo de transparencia: los niveles se suman ADENTRO y recién después el conjunto se
+ * mezcla con el fondo, con la opacidad y el modo del arte (igual que lo arma Illustrator).
+ */
+function formasDeBase(doc, base) {
+  const out = {}
+  for (const [nom, f] of Object.entries((base || {})._fms || {})) {
+    const gs = doc.newDictionary(), partes = [f.color]
+    f.niveles.forEach(([al, traz], i) => {
+      const o = doc.newDictionary()
+      o.put('Type', doc.newName('ExtGState'))
+      o.put('ca', Number(al))
+      gs.put(`A${i}`, o)
+      partes.push(`/A${i} gs\n${traz}\nf`)
+    })
+    const x = doc.newDictionary(), res = doc.newDictionary(), gr = doc.newDictionary(), bb = doc.newArray()
+    for (const v of f.bbox) bb.push(Number(v))
+    gr.put('Type', doc.newName('Group'))
+    gr.put('S', doc.newName('Transparency'))
+    gr.put('I', doc.newBoolean(true))
+    gr.put('K', doc.newBoolean(false))
+    res.put('ExtGState', gs)
+    x.put('Type', doc.newName('XObject'))
+    x.put('Subtype', doc.newName('Form'))
+    x.put('BBox', bb)
+    x.put('Group', gr)
+    x.put('Resources', res)
+    x.put('TizadaGrupo', doc.newBoolean(true))          // el aplanado para el RIP no le saca el grupo
+    out[nom] = doc.addStream(new TextEncoder().encode(partes.join('\n')), x)
+  }
+  return out
+}
+
+const CLAVES_REC = ['_grads', '_gss', '_fms']
+
+/** De lo que juntó la base, SÓLO lo que nombra este estampado (degradados y patrones, opacidades,
+ *  sombras). null si no usa nada. */
+export function recursosDe(base, estampado) {
+  const noms = new Set(String(estampado || '').match(/\/TZ[GSF][0-9a-f]{8}/g) || [])
+  if (!noms.size) return null
+  const rec = {}
+  for (const k of CLAVES_REC) {
+    const v = Object.entries((base || {})[k] || {}).filter(([n]) => noms.has(n))
+    if (v.length) rec[k] = Object.fromEntries(v)
+  }
+  return rec
+}
+
+/** Lo mismo, y la base queda vacía: vive entre prendas y pedidos, y cada nombre deja su sombra. */
+export function sacarRecursos(base, estampado) {
+  const rec = recursosDe(base, estampado)
+  for (const k of CLAVES_REC) delete base[k]
+  return rec
+}
+
+/**
+ * Escribe en `res` (los /Resources de una página) lo que nombra el estampado.
+ * 🔴 El mismo estampado se pega en varios lados (la pieza, la hoja, la guía de la ficha): si el recurso
+ * falta en alguno, ese PDF nombra algo que no existe y no se dibuja. TODO el que lo escriba pasa por acá.
+ */
+export function ponerRecursos(doc, res, rec) {
+  if (!rec) return
+  const pats = patternsDeBase(doc, rec)
+  if (pats) res.put('Pattern', pats)
+  const gss = extGStatesDeBase(doc, rec)
+  if (gss) res.put('ExtGState', gss)
+  const fms = Object.entries(formasDeBase(doc, rec))
+  if (!fms.length) return
+  let xos = res.get('XObject')
+  if (!xos || xos.isNull()) { xos = doc.newDictionary(); res.put('XObject', xos) }
+  for (const [nom, xo] of fms) xos.put(nom.slice(1), xo)
+}
+
 export function documentoPieza(mupdf, mesaDoc, pagina, base, estampado = '') {
   const out = new mupdf.PDFDocument()
   const { xo } = formDeMesa(mupdf, out, mesaDoc, pagina)
@@ -294,10 +389,7 @@ export function documentoPieza(mupdf, mesaDoc, pagina, base, estampado = '') {
   const xos = out.newDictionary()
   xos.put(base.nom.slice(1), xo)
   res.put('XObject', xos)
-  const pats = patternsDeBase(out, base)       // los degradados del nombre (MAPA 829)
-  if (pats) res.put('Pattern', pats)
-  const gss = extGStatesDeBase(out, base)      // y sus opacidades / modos de fusión
-  if (gss) res.put('ExtGState', gss)
+  ponerRecursos(out, res, recursosDe(base, estampado))   // degradados, opacidades y sombras del nombre
   const contenido = new TextEncoder().encode(base.baseStream + estampado)
   const page = out.addPage([0, 0, base.W + 2 * base.B, base.H + 2 * base.B], 0, res, contenido)
   out.insertPage(out.countPages(), page)

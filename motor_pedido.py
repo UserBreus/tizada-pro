@@ -2133,6 +2133,17 @@ def _separaciones(pg_obj, vistos):
     return enc
 
 
+def _checks_apariencias(path_arte):
+    """El aviso (no frena) de los efectos del nombre/número que no se pueden copiar. Lo usan las
+    dos validaciones, la clásica y la separada. Gemelo: `checksApariencias` (arte/mapeo.js)."""
+    nr = apariencias_no_reproducibles(path_arte)
+    if not nr:
+        return []
+    return [{"nombre": "Efectos del nombre/número que no se copian", "ok": False, "aviso": True,
+             "detalle": "; ".join(nr) + ". Podés seguir igual. Para que salga como en el arte, cambiá "
+                        "ese efecto en Illustrator (sin «Expandir apariencia»: el texto deja de ser texto)"}]
+
+
 def validar_arte(path_arte, path_plantilla, carpeta_fuentes):
     db, da = _abrir(path_plantilla), _abrir(path_arte)
     checks, ok = [], True
@@ -2186,6 +2197,7 @@ def validar_arte(path_arte, path_plantilla, carpeta_fuentes):
     pers = extraer_personalizacion(path_arte)
     checks.append({"nombre": "Placeholders de personalización", "ok": bool(pers),
                    "detalle": f"{len(pers)} mesas de espalda" if pers else "no encontrados (pedido sin texto/número)"})
+    checks += _checks_apariencias(path_arte)
 
     return {"aprobado": bool(ok), "checks": checks, "tintas": tintas,
             "fuentes_requeridas": requeridas, "fuentes_faltantes": sorted(faltan_f),
@@ -2436,10 +2448,46 @@ def _n_comp_cs(o):
             base = str(o[0])
             if base == "/ICCBased" and len(o) > 1:
                 return int(o[1].get("/N", 0)) or None
-            if base == "/DeviceN" and len(o) > 1:
-                return len(o[1])
-            return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1}.get(base)
+            return {"/CalRGB": 3, "/CalGray": 1}.get(base)      # Separation/DeviceN: ver `_tinta_cmyk`
         return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
+    except Exception:
+        return None
+
+
+_PROCESO = {"/Cyan": 0, "/Magenta": 1, "/Yellow": 2, "/Black": 3}
+
+
+def _es_tinta(o):
+    """¿Es un color por TINTAS (`/Separation`, `/DeviceN`) y no CMYK/RGB/gris?"""
+    try:
+        return isinstance(o, pikepdf.Array) and str(o[0]) in ("/Separation", "/DeviceN")
+    except Exception:
+        return False
+
+
+def _tinta_cmyk(o, vals):
+    """Un color por TINTAS llevado a CMYK, `("k", [c, m, y, k])`; None si no se puede (MAPA 830).
+
+    🔴 Antes una tinta plana (Pantone) se leía como GRIS: «100 % de la tinta» es 1, y `1 g` es BLANCO —
+    el nombre salía invertido. Con las tintas de proceso (Illustrator arma así los degradados que no usan
+    las cuatro) es exacto; con una plana se usa el equivalente CMYK que trae el propio archivo."""
+    try:
+        noms = [str(o[1])] if str(o[0]) == "/Separation" else [str(x) for x in o[1]]
+        if len(noms) != len(vals):
+            return None
+        if all(n in _PROCESO or n == "/None" for n in noms):
+            r = [0.0, 0.0, 0.0, 0.0]
+            for n, v in zip(noms, vals):
+                if n in _PROCESO:
+                    r[_PROCESO[n]] = round(float(v), 4)
+            return ("k", r)
+        if len(noms) != 1 or _n_comp_cs(o[2]) != 4:
+            return None
+        d = _fn_shading(o[3])
+        if d is None or d["t"] != 2 or len(d["c0"]) != 4 or len(d["c1"]) != 4:
+            return None
+        t = max(0.0, min(1.0, float(vals[0]))) ** d["n"]
+        return ("k", [round(a + (b - a) * t, 4) for a, b in zip(d["c0"], d["c1"])])
     except Exception:
         return None
 
@@ -2465,6 +2513,12 @@ def _gs_de(gs):
         return None
 
 
+def _seis(x):
+    """El número con 6 cifras: mupdf (el navegador) lee en precisión simple, 446.64 → 446.640015, y sin
+    esto los dos motores no dan idéntico."""
+    return float(f"{float(x):.6g}")
+
+
 def _degradado_de(pat):
     """El degradado de un Pattern de tipo 2, listo para volver a dibujarlo; None si no se puede.
     Devuelve también `plano`: el color del primer paro, por si hay que caer a color liso."""
@@ -2485,7 +2539,7 @@ def _degradado_de(pat):
         if d is None:
             return None
         m = pat.get("/Matrix")
-        mat = [round(float(x), 6) for x in m] if m is not None and len(m) == 6 else [1, 0, 0, 1, 0, 0]
+        mat = [_seis(x) for x in m] if m is not None and len(m) == 6 else [1, 0, 0, 1, 0, 0]
         ext = sh.get("/Extend")
         return {
             "tipo": tipo,
@@ -2499,9 +2553,123 @@ def _degradado_de(pat):
         return None
 
 
+_ARBOL_NO = {"/Length", "/Filter", "/DecodeParms", "/DL", "/Metadata", "/PieceInfo", "/Properties", "/ProcSet",
+             "/StructParent", "/StructParents", "/LastModified"}
+_ARBOL_TOPE = 800000        # bytes: un patrón más pesado que esto no viaja con cada nombre
+
+
+def _arbol(o, queda, hondo=0):
+    """Un objeto del PDF con todo lo que cuelga de él, como datos sueltos (viajan en JSON y se vuelven a
+    escribir TAL CUAL en la pieza: `_de_arbol`). Los perfiles ICC quedan como su espacio de fábrica, igual
+    que los colores lisos. Tira ValueError si no se puede copiar entero (fotos JPEG, demasiado grande)."""
+    if hondo > 20:
+        raise ValueError("demasiado hondo")
+    if o is None or isinstance(o, bool):
+        return o
+    if isinstance(o, pikepdf.Name):
+        return {"N": str(o)[1:]}
+    if isinstance(o, pikepdf.String):
+        return {"S": bytes(o).decode("latin-1")}
+    if isinstance(o, pikepdf.Array):
+        if len(o) > 1 and str(o[0]) == "/ICCBased":
+            return {"N": {4: "DeviceCMYK", 3: "DeviceRGB", 1: "DeviceGray"}[int(o[1].get("/N", 0))]}
+        return [_arbol(x, queda, hondo + 1) for x in o]
+    if isinstance(o, (pikepdf.Dictionary, pikepdf.Stream)):
+        r = {"D": {str(k)[1:]: _arbol(v, queda, hondo + 1) for k, v in sorted(o.items()) if str(k) not in _ARBOL_NO}}
+        if isinstance(o, pikepdf.Stream):
+            fl = o.get("/Filter")
+            for f in ([] if fl is None else fl if isinstance(fl, pikepdf.Array) else [fl]):
+                if str(f) not in ("/FlateDecode", "/LZWDecode", "/ASCII85Decode", "/ASCIIHexDecode", "/RunLengthDecode"):
+                    raise ValueError("comprimido con pérdida")
+            r["B"] = o.read_bytes().decode("latin-1")
+            queda[0] -= len(r["B"])
+            if queda[0] < 0:
+                raise ValueError("demasiado grande")
+        return r
+    v = _seis(o)
+    return int(v) if v == int(v) else v
+
+
+def _de_arbol(pdf, t):
+    """Vuelve a escribir en `pdf` lo que guardó `_arbol`."""
+    if isinstance(t, list):
+        return pikepdf.Array([_de_arbol(pdf, x) for x in t])
+    if not isinstance(t, dict):
+        return t
+    if "N" in t:
+        return pikepdf.Name("/" + t["N"])
+    if "S" in t:
+        return pikepdf.String(t["S"].encode("latin-1"))
+    d = {"/" + k: _de_arbol(pdf, v) for k, v in t["D"].items() if v is not None}
+    if "B" not in t:
+        return pikepdf.Dictionary(d)
+    st = pdf.make_stream(t["B"].encode("latin-1"))
+    for k, v in d.items():
+        st[k] = v
+    return st
+
+
+def _canon_arbol(t):
+    """El mismo texto siempre para el mismo objeto (para ponerle nombre)."""
+    if isinstance(t, bool) or t is None:
+        return "tf?"[0 if t is True else 1 if t is False else 2]
+    if isinstance(t, list):
+        return "[" + ",".join(_canon_arbol(x) for x in t) + "]"
+    if not isinstance(t, dict):
+        return f"{float(t):g}"
+    if "N" in t:
+        return "/" + t["N"]
+    if "S" in t:
+        return "(" + t["S"] + ")"
+    return "<" + ",".join(k + ":" + _canon_arbol(v) for k, v in sorted(t["D"].items())) + ">" + t.get("B", "")
+
+
+def _patron_de(pat):
+    """Un PATRÓN (dibujito que se repite), o un degradado que no es de los simples, copiado ENTERO con sus
+    colores, transparencias y tintas (MAPA 830). None si no se puede copiar: eso queda con aviso."""
+    try:
+        tipo = int(pat.get("/PatternType", 0))
+        if tipo not in (1, 2) or (tipo == 1 and int(pat.get("/PaintType", 1)) != 1):
+            return None
+        m = pat.get("/Matrix")
+        mat = [_seis(x) for x in m] if m is not None and len(m) == 6 else [1, 0, 0, 1, 0, 0]
+        if abs(mat[0] * mat[3] - mat[1] * mat[2]) < 1e-9:
+            return None
+        plano = None                    # un color liso del patrón, para donde sólo entra uno
+        if tipo == 2:
+            sh = pat["/Shading"]
+            fn = sh.get("/Function")
+            d = _fn_shading(fn[0] if isinstance(fn, pikepdf.Array) and len(fn) == 1 else fn) if fn is not None else None
+            while d and d["t"] == 3:
+                d = d["fns"][0]
+            cs = sh.get("/ColorSpace")
+            if d and _es_tinta(cs):
+                plano = _tinta_cmyk(cs, d["c0"])
+            elif d and _n_comp_cs(cs) == len(d["c0"]):
+                plano = ({4: "k", 3: "rg", 1: "g"}[len(d["c0"])], [round(v, 4) for v in d["c0"]])
+        else:
+            for ins in _insts_planas(pat, pat.get("/Resources", {}) or {})[0]:
+                if str(ins.operator) in ("k", "rg", "g"):
+                    plano = (str(ins.operator), [round(float(x), 4) for x in ins.operands])
+                    break
+        arb = _arbol(pat, [_ARBOL_TOPE])
+        arb["D"].pop("Matrix", None)
+        return {"pat": arb, "h": _fnv1a(_canon_arbol(arb)), "estira": tipo == 2,
+                "plano": [plano[0], list(plano[1])] if plano else ["k", [0.0, 0.0, 0.0, 1.0]], "m": mat}
+    except Exception:
+        return None
+
+
+def _relleno_de(pat):
+    """El relleno que NO es un color liso: degradado simple, o cualquier otro copiado entero."""
+    return _degradado_de(pat) or _patron_de(pat)
+
+
 def _color_primer_paro(deg):
     """El color del primer paro del degradado (respaldo: con esto NUNCA sale negro)."""
     try:
+        if deg.get("pat") is not None:
+            return (deg["plano"][0], list(deg["plano"][1]))
         fn = deg["fn"]
         while fn.get("t") == 3 and fn.get("fns"):
             fn = fn["fns"][0]
@@ -2543,10 +2711,9 @@ def _colores_personalizable(path_arte):
                     base = str(o[0])
                     if base == "/ICCBased" and len(o) > 1:
                         return int(o[1].get("/N", 0)) or None
-                    if base == "/DeviceN" and len(o) > 1:
-                        try: return len(o[1])
-                        except Exception: return None
-                    return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1}.get(base)
+                    if _es_tinta(o):
+                        return o                     # por tintas: lo resuelve `_tinta_cmyk`
+                    return {"/CalRGB": 3, "/CalGray": 1}.get(base)
                 return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
             except Exception:
                 return None
@@ -2582,13 +2749,17 @@ def _colores_personalizable(path_arte):
                         # 🎨 DEGRADADO: el relleno es un recurso `/Pattern`, no números. Se toma el
                         # color del PRIMER PARO, así el camino sin pasadas no saca el nombre NEGRO.
                         _pat = (_resu.get("/Pattern", {}) or {}).get(str(inst.operands[-1]))
-                        _dg = _degradado_de(_pat) if _pat is not None else None
+                        _dg = _relleno_de(_pat) if _pat is not None else None
                         _c1 = _color_primer_paro(_dg) if _dg else None
                         if _c1:
                             cur = (_c1[0], tuple(_c1[1]))
                     else:
                         vals = [float(x) for x in inst.operands]
-                        o2 = _op_n.get(cur_cs_n or len(vals))
+                        _ti = _es_tinta(cur_cs_n)
+                        if _ti:
+                            _t4 = _tinta_cmyk(cur_cs_n, vals)
+                            cur = (_t4[0], tuple(_t4[1])) if _t4 else None
+                        o2 = None if _ti else _op_n.get(cur_cs_n or len(vals))
                         if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
                             cur = (o2, tuple(round(v, 4) for v in vals))
                 except Exception:
@@ -2669,10 +2840,9 @@ def _trazo_personalizable(path_arte):
                     base = str(o[0])
                     if base == "/ICCBased" and len(o) > 1:
                         return int(o[1].get("/N", 0)) or None
-                    if base == "/DeviceN" and len(o) > 1:
-                        try: return len(o[1])
-                        except Exception: return None
-                    return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1}.get(base)
+                    if _es_tinta(o):
+                        return o                     # por tintas: lo resuelve `_tinta_cmyk`
+                    return {"/CalRGB": 3, "/CalGray": 1}.get(base)
                 return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
             except Exception:
                 return None
@@ -2699,7 +2869,11 @@ def _trazo_personalizable(path_arte):
             elif op in ("SCN", "SC"):          # color de TRAZO en colorspace nombrado
                 try:
                     vals = [float(x) for x in inst.operands]
-                    o2 = _op_n.get(scs_n or len(vals))
+                    _ti = _es_tinta(scs_n)
+                    if _ti:
+                        _t4 = _tinta_cmyk(scs_n, vals)
+                        scol = (_t4[0], tuple(_t4[1])) if _t4 else None
+                    o2 = None if _ti else _op_n.get(scs_n or len(vals))
                     if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
                         scol = (o2, tuple(round(v, 4) for v in vals))
                 except Exception:
@@ -2745,40 +2919,262 @@ def _trazo_personalizable(path_arte):
     return res
 
 
+# ─── SOMBRA DIFUMINADA Y RESPLANDOR (MAPA 830) ──────────────────────────────────────────────
+# Operadores que ponen color o transparencia: para MEDIR la forma del texto se dibuja en negro liso.
+_OPS_COLOR = {"k", "K", "rg", "RG", "g", "G", "cs", "CS", "scn", "SCN", "sc", "SC", "gs", "sh", "Do", "ri",
+              "BDC", "BMC", "EMC", "MP", "DP", "TZgrupo", "INLINE IMAGE"}
+_OPS_PINTA = {"f", "F", "f*", "S", "s", "B", "B*", "b", "b*"}
+
+
+def _color_de_imagen(xo, opaco):
+    """El color de una imagen de UN SOLO color (así guarda Illustrator la sombra: el dibujo está en
+    su opacidad), `(op, [valores])`. None si tiene más de un color. `opaco` = qué píxeles se ven
+    (alto·ancho, en fila): donde la opacidad es 0 la imagen trae cualquier otra cosa."""
+    import numpy as _np
+    if int(xo.get("/BitsPerComponent", 8)) != 8:
+        return None
+    datos = _np.frombuffer(xo.read_bytes(), dtype=_np.uint8)
+    cs = xo.get("/ColorSpace")
+    indexado = isinstance(cs, pikepdf.Array) and str(cs[0]) == "/Indexed"
+    base = cs[1] if indexado else cs
+    tinta = _es_tinta(base)
+    n = (1 if str(base[0]) == "/Separation" else len(base[1])) if tinta else _n_comp_cs(base)
+    op = "k" if tinta else {4: "k", 3: "rg", 1: "g"}.get(n)
+    por = 1 if indexado else n
+    if op is None or len(datos) < len(opaco) * por or not opaco.any():
+        return None
+    vis = datos[:len(opaco) * por].reshape(-1, por)[opaco]
+    if (vis != vis[0]).any():
+        return None
+    crudo = [int(v) for v in vis[0]]
+    if indexado:
+        tabla = cs[3].read_bytes() if isinstance(cs[3], pikepdf.Stream) else bytes(cs[3])
+        crudo = list(tabla[crudo[0] * n:crudo[0] * n + n])
+        if len(crudo) != n:
+            return None
+    if tinta:
+        return _tinta_cmyk(base, [v / 255.0 for v in crudo])
+    return (op, [round(v / 255.0, 4) for v in crudo])
+
+
+def _a_pike(insts):
+    """`_Inst` (las nuestras) → instrucciones que pikepdf sabe escribir."""
+    from decimal import Decimal
+    def num(o):
+        return Decimal(f"{o:.8f}") if isinstance(o, float) else o
+    return [pikepdf.ContentStreamInstruction([num(o) for o in i.operands], pikepdf.Operator(str(i.operator)))
+            for i in insts]
+
+
+def _forma_de_texto(insts, desde, hasta, resu, caja, ancho, alto, solo_relleno):
+    """La tinta (alto×ancho, 0..255) de lo que se pinta entre las instrucciones `desde` y `hasta`,
+    en negro liso, mirando sólo `caja`. Se usa para MEDIR; nada de esto se dibuja en la salida."""
+    import numpy as _np
+    ops, tr, pila = [], 0, []
+    for i, ins in enumerate(insts):
+        op = str(ins.operator)
+        if op in _OPS_COLOR:
+            continue
+        en = desde <= i < hasta
+        if op == "q":
+            pila.append(tr)
+        elif op == "Q" and pila:
+            tr = pila.pop()
+        elif op == "Tr":
+            tr = _tr_de(ins, tr)
+            continue
+        if op in _OPS_PINTA:
+            if not en or (solo_relleno and op in ("S", "s")):
+                ops.append(_Inst([], "n"))
+            elif solo_relleno and op in ("B", "B*", "b", "b*"):
+                ops.append(_Inst([], "f"))
+            else:
+                ops.append(ins)
+            continue
+        if op in ("Tj", "TJ", "'", '"'):
+            m = tr if en else 3
+            if en and solo_relleno:
+                m = {1: 3, 2: 0, 5: 7, 6: 4}.get(tr, tr)
+            ops.append(_Inst([m], "Tr"))
+        ops.append(ins)
+    ops.extend(_Inst([], "Q") for _ in range(sum(1 for x in ops if str(x.operator) == "q")
+                                             - sum(1 for x in ops if str(x.operator) == "Q")))
+    pdf = pikepdf.new()
+    try:
+        x0, y0, x1, y1 = caja
+        # la página se lleva a escala 1 px = 1 pt y con el origen en la caja: sin límites de tamaño
+        # …dibujada `ss` veces más grande y promediada: MuPDF apoya cada letra en un píxel entero
+        ss = max(1, min(6, 1800 // max(ancho, alto)))
+        kx, ky = ancho * ss / (x1 - x0), alto * ss / (y1 - y0)
+        pg = pdf.add_blank_page(page_size=(ancho * ss, alto * ss))
+        fts = pikepdf.Dictionary()
+        for k, v in (resu.get("/Font", {}) or {}).items():
+            if getattr(v, "is_indirect", False):
+                fts[k] = pdf.copy_foreign(v)
+        pg.obj["/Resources"] = pikepdf.Dictionary({"/Font": fts})
+        cab = f"q {kx:.8f} 0 0 {ky:.8f} {-x0 * kx:.6f} {-y0 * ky:.6f} cm\n".encode("ascii")
+        pg.obj["/Contents"] = pdf.make_stream(cab + pikepdf.unparse_content_stream(_a_pike(ops)) + b"\nQ\n")
+        buf = io.BytesIO()
+        pdf.save(buf)
+    finally:
+        pdf.close()
+    d = fitz.open("pdf", buf.getvalue())
+    try:
+        px = d[0].get_pixmap(colorspace=fitz.csGRAY, alpha=False)
+        a = _np.frombuffer(px.samples, dtype=_np.uint8).reshape(px.height, px.stride)[:alto * ss, :ancho * ss]
+        return 255.0 - a.astype(float).reshape(alto, ss, ancho, ss).mean(axis=(1, 3))
+    finally:
+        d.close()
+
+
+def _sombras_de_mesa(insts, resu, pg):
+    """Las imágenes de las capas de personalización que son la SOMBRA (o el resplandor) de su texto:
+    `{índice del Do: {"color", "de", "s", "dx", "dy", "esc"} | None}`; None = no se pudo reconocer.
+    Medidas en puntos de la mesa; `esc` = el tamaño del texto en esos mismos puntos.
+    Costo cero si la mesa no trae imágenes en esas capas."""
+    import numpy as _np
+    import sombra_vector as _SV
+    ims, dentro = [], 0
+    ctm, pila = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], []
+    tam, tm, esc_txt = 1.0, 1.0, None
+    abierta = []
+    for i, ins in enumerate(insts):
+        op = str(ins.operator)
+        if op == "q":
+            pila.append((ctm, tam))
+        elif op == "Q":
+            if pila:
+                ctm, tam = pila.pop()
+        elif op == "cm":
+            try:
+                ctm = _m_mul([float(x) for x in ins.operands], ctm)
+            except Exception:
+                pass
+        elif op == "BT":
+            tm = 1.0
+        elif op == "Tf":
+            try: tam = float(ins.operands[1])
+            except Exception: pass
+        elif op == "Tm":
+            try: tm = (float(ins.operands[0]) ** 2 + float(ins.operands[1]) ** 2) ** 0.5
+            except Exception: pass
+        elif op == "BDC" and len(ins.operands) == 2 and str(ins.operands[0]) == "/OC":
+            if dentro or any(_norm_nombre(n) not in CAPAS_GRAFICAS for n in _nombres_oc(ins.operands[1], pg)):
+                dentro += 1
+        elif op in ("BDC", "BMC") and dentro:
+            dentro += 1
+        elif op == "EMC" and dentro:
+            dentro -= 1
+            if not dentro:
+                for im in abierta:
+                    im["hasta"] = im["hasta"] or i
+                abierta = []
+        elif dentro and op in ("Tj", "TJ", "'", '"'):
+            for im in abierta:
+                if im["esc"] is None:
+                    im["esc"] = abs(tam) * tm * (ctm[0] ** 2 + ctm[1] ** 2) ** 0.5
+        elif dentro and op == "Do" and ins.operands:
+            xo = (resu.get("/XObject", {}) or {}).get(str(ins.operands[0]))
+            if xo is None or str(xo.get("/Subtype", "")) != "/Image":
+                continue
+            for im in abierta:             # la sombra anterior llega hasta donde empieza ésta
+                im["hasta"] = im["hasta"] or i
+            im = {"i": i, "xo": xo, "m": list(ctm), "hasta": None, "esc": None}
+            ims.append(im)
+            abierta = [im]
+    res = {}
+    for im in ims:
+        res[im["i"]] = None
+        try:
+            xo, (a, b, c, d, e, f) = im["xo"], im["m"]
+            sm = xo.get("/SMask")
+            if sm is None or not im["esc"] or a <= 0 or d <= 0 or abs(b) > 1e-6 * a or abs(c) > 1e-6 * d:
+                continue
+            w, h = int(sm["/Width"]), int(sm["/Height"])
+            if int(sm.get("/BitsPerComponent", 8)) != 8 or w * h > 60000000:
+                continue
+            foto = _np.frombuffer(sm.read_bytes(), dtype=_np.uint8)[:w * h]
+            col = _color_de_imagen(xo, foto > 0) if (int(xo["/Width"]), int(xo["/Height"])) == (w, h) else None
+            if col is None:
+                continue
+            foto = foto.reshape(h, w).astype(float)
+            # con más de 1200 celdas por lado no se mide mejor, sólo se tarda más
+            k = max(1, int(_np.ceil(max(w, h) / 1200.0)))
+            w2, h2 = w // k, h // k
+            foto = foto[:h2 * k, :w2 * k].reshape(h2, k, w2, k).mean(axis=(1, 3))
+            caja = (e, f + d * (h - h2 * k) / h, e + a * (w2 * k) / w, f + d)
+            formas = {q: _forma_de_texto(insts, im["i"] + 1, im["hasta"], resu, caja, w2, h2, q == "f")
+                      for q in ("f", "t")}
+            r = _SV.medir(foto, formas, (caja[2] - caja[0]) / w2, (caja[3] - caja[1]) / h2)
+            if r is not None:
+                res[im["i"]] = dict(r, color=col, esc=im["esc"])
+        except Exception as ex:
+            print(f"  [apariencia] no se pudo medir un efecto del nombre/número: {ex!r}", flush=True)
+    return res
+
+
 def apariencias_no_reproducibles(path_arte):
     """Lo que el arte le pide al nombre/número y el sistema NO puede repetir en otro texto.
-    Devuelve una lista de frases cortas, ya en castellano, para el aviso del paso Arte."""
-    doc = _abrir_pike(path_arte)
+    Devuelve una lista de frases cortas, ya en castellano, para el aviso del paso Arte.
+
+    Desde la 830 la sombra difuminada, el resplandor y los patrones se copian solos: acá quedan
+    únicamente los que de verdad no se pudieron (ver `_sombras_de_mesa` y `_relleno_de`)."""
     halla = {}
     try:
+        doc = _abrir_pike(path_arte)
         for i, pg in enumerate(doc.pages, 1):
             insts, resu = _insts_y_res(pg)
-            dentro = 0
-            for inst in insts:
+            dentro, fotos, textos, sombras = 0, 0, 0, None
+            # MÁSCARA de opacidad vigente (así guarda Illustrator el brillo interior y el desvanecido):
+            # `mask` = la puso este nivel · `mask_g` = la trae el grupo que lo contiene
+            mask, mask_g, pila = False, False, []
+            for k, inst in enumerate(insts):
                 op = str(inst.operator)
+                if op == "q":
+                    pila.append((mask, mask_g))
+                elif op == "Q" and pila:
+                    mask, mask_g = pila.pop()
+                elif op == "TZgrupo":
+                    mask, mask_g = False, mask or mask_g
+                elif op == "gs" and inst.operands:
+                    g = (resu.get("/ExtGState", {}) or {}).get(str(inst.operands[0]))
+                    if g is not None and "/SMask" in g:
+                        mask = isinstance(g["/SMask"], pikepdf.Dictionary)
+                elif dentro and (mask or mask_g) and (op in _OPS_PINTA or op in ("Tj", "TJ", "'", '"', "sh")):
+                    halla.setdefault("brillo interior o borde desvanecido que no se pudo copiar: "
+                                     "el texto sale sin él", []).append(i)
                 # mismo criterio que `_pasadas_personalizable`: una capa que no es de GRÁFICA
                 if op == "BDC" and len(inst.operands) == 2 and str(inst.operands[0]) == "/OC":
                     _nn = [_norm_nombre(n) for n in _nombres_oc(inst.operands[1], pg)]
                     if any(n not in CAPAS_GRAFICAS for n in _nn) or dentro:
+                        if not dentro:
+                            fotos = textos = 0
                         dentro += 1
                 elif op in ("BDC", "BMC") and dentro:
                     dentro += 1
                 elif op == "EMC" and dentro:
                     dentro -= 1
-                elif dentro and op in ("scn", "sc") and inst.operands and str(inst.operands[-1]).startswith("/"):
+                    if not dentro and fotos:
+                        halla.setdefault(("sombra o brillo que no se pudo copiar: el texto sale sin él" if textos else
+                                          "texto con desenfoque: en el archivo quedó como una foto y no se puede cambiar"),
+                                         []).append(i)
+                elif dentro and op in ("Tj", "TJ", "'", '"'):
+                    textos += 1
+                elif dentro and op in ("scn", "sc", "SCN", "SC") and inst.operands and str(inst.operands[-1]).startswith("/"):
                     pat = (resu.get("/Pattern", {}) or {}).get(str(inst.operands[-1]))
-                    try:
-                        if pat is not None and int(pat.get("/PatternType", 2)) == 1:
-                            halla.setdefault("patrón de mosaico", []).append(i)
-                    except Exception:
-                        pass
+                    if pat is None:
+                        continue
+                    if op in ("SCN", "SC"):
+                        halla.setdefault("borde con degradado o patrón: sale de un color liso", []).append(i)
+                    elif _relleno_de(pat) is None:
+                        halla.setdefault("relleno con un patrón o degradado que no se pudo copiar", []).append(i)
                 elif dentro and op == "Do" and inst.operands:
                     xo = (resu.get("/XObject", {}) or {}).get(str(inst.operands[0]))
-                    try:
-                        if xo is not None and str(xo.get("/Subtype")) == "/Image":
-                            halla.setdefault("efecto rasterizado (sombra paralela o desenfoque)", []).append(i)
-                    except Exception:
-                        pass
+                    if xo is not None and str(xo.get("/Subtype", "")) == "/Image":
+                        if sombras is None:
+                            sombras = _sombras_de_mesa(insts, resu, pg)
+                        if sombras.get(k) is None:
+                            fotos += 1
     except Exception:
         return []
     return [f"{k} (mesa {', '.join(str(x) for x in sorted(set(v)))})" for k, v in sorted(halla.items())]
@@ -2830,10 +3226,9 @@ def _pasadas_personalizable(path_arte):
                     base = str(o[0])
                     if base == "/ICCBased" and len(o) > 1:
                         return int(o[1].get("/N", 0)) or None
-                    if base == "/DeviceN" and len(o) > 1:
-                        try: return len(o[1])
-                        except Exception: return None
-                    return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1}.get(base)
+                    if _es_tinta(o):
+                        return o                     # por tintas: lo resuelve `_tinta_cmyk`
+                    return {"/CalRGB": 3, "/CalGray": 1}.get(base)
                 return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
             except Exception:
                 return None
@@ -2851,6 +3246,9 @@ def _pasadas_personalizable(path_arte):
         _vuelve = False
         _no_repro = set()      # apariencias que NO se pueden reproducir (para avisar)
 
+        _tfs = 1.0             # tamaño del `Tf` (Illustrator pone 1 y la escala en `Tm`; Corel, no)
+        _sombras = None        # las fotos que son la sombra de su texto (`_sombras_de_mesa`)
+
         _acum, _pl = "", []      # texto y pasadas de la capa que se está recorriendo
         # DÓNDE empieza cada pasada. La apariencia «sombra dura / relieve» de Illustrator es el
         # MISMO texto dibujado dos veces con un `Td` en el medio: si no se guarda ese corrimiento,
@@ -2861,7 +3259,7 @@ def _pasadas_personalizable(path_arte):
         tm = tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
         tl = 0.0
 
-        def _add(pasada, nueva=False):
+        def _add(pasada, nueva=False, contorno=False):
             # Un texto se dibuja glifo a glifo (6 `Tj`/`S` seguidos = UNA capa, no seis): las
             # pasadas consecutivas idénticas son la misma capa de la apariencia.
             # OJO: el desplazamiento NO entra en la comparación —dentro de una misma pasada cada
@@ -2871,14 +3269,24 @@ def _pasadas_personalizable(path_arte):
             if _pl and _pl[-1] == pasada and not nueva:
                 return
             _pl.append(pasada)
-            _org.append((tm[4], tm[5], (tm[0] ** 2 + tm[1] ** 2) ** 0.5 or 1.0))
+            if pasada["t"] == "e":
+                _org.append(None)          # la sombra va siempre con lo que tiene encima
+            elif contorno and any(_org):
+                # el borde viene como CONTORNOS, no como texto: es el del texto que tiene debajo
+                _org.append([o for o in _org if o][-1])
+            else:
+                _org.append((tm[4], tm[5], ((tm[0] ** 2 + tm[1] ** 2) ** 0.5) * abs(_tfs) or 1.0))
 
-        for inst in insts:
+        for _ii, inst in enumerate(insts):
             op = str(inst.operator)
             if op == "q":
-                _gstack.append((fcol, fcs_n, scol, scs_n, sw, tr, fdeg, sd, fgs, _grupo)); continue
+                _gstack.append((fcol, fcs_n, scol, scs_n, sw, tr, fdeg, sd, fgs, _grupo, _tfs)); continue
             if op == "Q":
-                if _gstack: fcol, fcs_n, scol, scs_n, sw, tr, fdeg, sd, fgs, _grupo = _gstack.pop()
+                if _gstack: fcol, fcs_n, scol, scs_n, sw, tr, fdeg, sd, fgs, _grupo, _tfs = _gstack.pop()
+                continue
+            if op == "Tf":
+                try: _tfs = float(inst.operands[1]) or 1.0
+                except Exception: pass
                 continue
             if op == "TZgrupo":
                 _grupo += 1; continue
@@ -2925,7 +3333,7 @@ def _pasadas_personalizable(path_arte):
                         fdeg = None
                         _pat = (_resu.get("/Pattern", {}) or {}).get(str(inst.operands[-1]))
                         if _pat is not None:
-                            fdeg = _degradado_de(_pat)
+                            fdeg = _relleno_de(_pat)
                             if fdeg is not None:
                                 fcol = _color_primer_paro(fdeg) or ("k", (0.0, 0.0, 0.0, 1.0))
                             else:
@@ -2934,7 +3342,11 @@ def _pasadas_personalizable(path_arte):
                     else:
                         fdeg = None
                         vals = [float(x) for x in inst.operands]
-                        o2 = _op_n.get(fcs_n or len(vals))
+                        _ti = _es_tinta(fcs_n)
+                        if _ti:
+                            _t4 = _tinta_cmyk(fcs_n, vals)
+                            fcol = (_t4[0], tuple(_t4[1])) if _t4 else None
+                        o2 = None if _ti else _op_n.get(fcs_n or len(vals))
                         if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
                             fcol = (o2, tuple(round(v, 4) for v in vals))
                 except Exception:
@@ -2942,7 +3354,11 @@ def _pasadas_personalizable(path_arte):
             elif op in ("SCN", "SC"):
                 try:
                     vals = [float(x) for x in inst.operands]
-                    o2 = _op_n.get(scs_n or len(vals))
+                    _ti = _es_tinta(scs_n)
+                    if _ti:
+                        _t4 = _tinta_cmyk(scs_n, vals)
+                        scol = (_t4[0], tuple(_t4[1])) if _t4 else None
+                    o2 = None if _ti else _op_n.get(scs_n or len(vals))
                     if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
                         scol = (o2, tuple(round(v, 4) for v in vals))
                 except Exception:
@@ -3005,13 +3421,19 @@ def _pasadas_personalizable(path_arte):
                     if _pl and _org and len(_org) == len(_pl):
                         # Corrimiento de cada capa respecto de la primera, en fracción del tamaño
                         # (el `Td` de Illustrator ya viene así: su `Tf` es 1 y la escala va en `Tm`).
-                        x0_, y0_, esc = _org[0]
+                        x0_, y0_, esc = next((o for o in _org if o), (0.0, 0.0, 1.0))
                         for _i, _pp in enumerate(_pl):
+                            if _org[_i] is None:
+                                continue
                             _ddx = (_org[_i][0] - x0_) / esc
                             _ddy = (_org[_i][1] - y0_) / esc
                             if abs(_ddx) > 0.002 or abs(_ddy) > 0.002:
                                 _pp["dx"] = round(_ddx, 5)
                                 _pp["dy"] = round(_ddy, 5)
+                            # copia AGRANDADA (efecto Transformar con escala): cuánto respecto de la 1ª
+                            _sc = _org[_i][2] / esc
+                            if abs(_sc - 1.0) > 0.002:
+                                _pp["sc"] = round(_sc, 5)
                     if t and _pl:
                         per.setdefault(t, list(_pl))
                     if _capa and _pl:    # también por capa (fuente CID: el texto no es clave)
@@ -3021,7 +3443,23 @@ def _pasadas_personalizable(path_arte):
             if not dentro:
                 continue
 
-            if op in ("Tj", "TJ", "'", '"'):
+            if op == "Do" and inst.operands:
+                # 🌫️ SOMBRA DIFUMINADA / RESPLANDOR: Illustrator la deja como una FOTO con la forma del
+                # texto del arte. Se guarda la receta (medida) y el motor la dibuja de nuevo, en
+                # vector, con el nombre que toque (MAPA 830). Va en su lugar de la pila: debajo.
+                _xo = (_resu.get("/XObject", {}) or {}).get(str(inst.operands[0]))
+                if _xo is not None and str(_xo.get("/Subtype", "")) == "/Image":
+                    if _sombras is None:
+                        _sombras = _sombras_de_mesa(insts, _resu, pg)
+                    _so = _sombras.get(_ii)
+                    if _so:
+                        _pp = {"t": "e", "color": (_so["color"][0], list(_so["color"][1])), "w": 0.0,
+                               "s": round(_so["s"] / _so["esc"], 4), "dx": round(_so["dx"] / _so["esc"], 4),
+                               "dy": round(_so["dy"] / _so["esc"], 4), "de": _so["de"]}
+                        if fgs and ("ca" in fgs or "bm" in fgs):
+                            _pp["gs"] = {k: v for k, v in fgs.items() if k in ("ca", "bm")}
+                        _add(_pp, True)
+            elif op in ("Tj", "TJ", "'", '"'):
                 _acum += _texto_de_tj(inst) or ""
                 # ¿este texto arranca ANTES que el anterior? Entonces el arte volvió al principio
                 # del renglón: lo que viene es otra capa de la apariencia (ver `_add`).
@@ -3050,13 +3488,13 @@ def _pasadas_personalizable(path_arte):
                 if tr in _TR_TRAZA and scol is not None and sw and sw > 0:
                     _add(_pasada_trazo(scol, sw, sd, fgs), _vuelve)
             elif op in ("S", "s") and scol is not None and sw and sw > 0:
-                _add(_pasada_trazo(scol, sw, sd, fgs))
+                _add(_pasada_trazo(scol, sw, sd, fgs), contorno=True)
             elif op in ("B", "B*", "b", "b*"):
                 # trazado con relleno Y trazo: PDF pinta primero el relleno y encima el trazo
                 if fcol is not None:
-                    _add({"t": "f", "color": (fcol[0], list(fcol[1])), "w": 0.0})
+                    _add({"t": "f", "color": (fcol[0], list(fcol[1])), "w": 0.0}, contorno=True)
                 if scol is not None and sw and sw > 0:
-                    _add(_pasada_trazo(scol, sw, sd, fgs))
+                    _add(_pasada_trazo(scol, sw, sd, fgs), contorno=True)
         if per:
             res[str(i + 1)] = per
     return res
@@ -3066,6 +3504,8 @@ def _canon_grad(deg):
     """La definición del degradado como texto, siempre igual (para nombrar el recurso)."""
     def g(v):
         return f"{float(v):g}"
+    if deg.get("pat") is not None:                 # patrón copiado entero (MAPA 830)
+        return "pat|" + ",".join(g(x) for x in deg["m"]) + "|" + deg["h"]
 
     def fn(d):
         if d.get("t") == 2:
@@ -3103,7 +3543,11 @@ def _fn_pdf(pdf, d):
 
 
 def pattern_pdf(pdf, deg):
-    """El degradado del arte, como recurso `/Pattern` de ESTE documento."""
+    """El degradado (o el patrón) del arte, como recurso `/Pattern` de ESTE documento."""
+    if deg.get("pat") is not None:
+        o = _de_arbol(pdf, deg["pat"])
+        o["/Matrix"] = pikepdf.Array([float(x) for x in deg["m"]])
+        return pdf.make_indirect(o)
     cs = {4: "/DeviceCMYK", 3: "/DeviceRGB", 1: "/DeviceGray"}[int(deg["ncomp"])]
     sh = pikepdf.Dictionary(ShadingType=int(deg["tipo"]), ColorSpace=pikepdf.Name(cs),
                             Coords=pikepdf.Array([float(x) for x in deg["coords"]]),
@@ -3142,12 +3586,7 @@ def extgstates_pdf(pdf, b):
 
 
 def patterns_pdf(pdf, b):
-    """Los degradados que usa el estampado de esta pieza, como diccionario `/Pattern`.
-
-    🔴 El mismo estampado se pega en TRES lados (la pieza suelta, la hoja compartida y la vista
-    previa): si el recurso falta en alguno, ese PDF referencia un nombre que no existe y el
-    degradado no se dibuja. Por eso los sitios que escriben el estampado llaman a esto.
-    """
+    """Los degradados que usa el estampado de esta pieza, como diccionario `/Pattern`."""
     g = (b or {}).get("_grads") or {}
     if not g:
         return None
@@ -3160,23 +3599,87 @@ def patterns_pdf(pdf, b):
     return d if len(d) else None
 
 
-def sumar_patterns(pdf, page_obj, b):
-    """Agrega a los /Resources de una página ya armada los degradados y las opacidades."""
-    for cat, hecho in (("/Pattern", patterns_pdf(pdf, b)), ("/ExtGState", extgstates_pdf(pdf, b))):
-        if hecho is None:
-            continue
-        try:
-            res = page_obj.get("/Resources")
-            if res is None:
-                page_obj["/Resources"] = pikepdf.Dictionary({cat: hecho})
-                continue
-            if cat in res:
-                for k, v in hecho.items():
-                    res[cat][k] = v
-            else:
-                res[cat] = hecho
-        except Exception:
-            pass
+def _nombre_forma(f):
+    """Nombre de una sombra dibujada, derivado de lo que dibuja."""
+    return "/TZF" + _fnv1a(f["color"] + "|" + "|".join(f"{a:g}:{t}" for a, t in f["niveles"]))
+
+
+def formas_pdf(pdf, b):
+    """Las SOMBRAS DIFUMINADAS del estampado, como diccionario `/XObject` (MAPA 830). Cada una es un
+    grupo de transparencia: los niveles se suman entre ellos ADENTRO y recién después el conjunto se
+    mezcla con el fondo, con la opacidad y el modo del arte (igual que lo arma Illustrator)."""
+    ff = (b or {}).get("_fms") or {}
+    if not ff:
+        return None
+    d = pikepdf.Dictionary()
+    for nom, f in ff.items():
+        gs, partes = pikepdf.Dictionary(), [f["color"]]
+        for i, (al, traz) in enumerate(f["niveles"]):
+            gs[f"/A{i}"] = pikepdf.Dictionary(Type=pikepdf.Name("/ExtGState"), ca=float(al))
+            partes.append(f"/A{i} gs\n{traz}\nf")
+        xo = pdf.make_stream("\n".join(partes).encode("latin-1"))
+        xo["/Type"], xo["/Subtype"] = pikepdf.Name("/XObject"), pikepdf.Name("/Form")
+        xo["/BBox"] = pikepdf.Array(f["bbox"])
+        xo["/Group"] = pikepdf.Dictionary(Type=pikepdf.Name("/Group"), S=pikepdf.Name("/Transparency"), I=True, K=False)
+        xo["/Resources"] = pikepdf.Dictionary({"/ExtGState": gs})
+        xo["/TizadaGrupo"] = True          # el aplanado para el RIP no le saca el grupo
+        d[nom] = xo
+    return d
+
+
+import re as _re_tz        # este módulo importa `re` adentro de cada función
+_RX_RECURSO_TZ = _re_tz.compile(r"/TZ[GSF][0-9a-f]{8}")
+
+
+def recursos_estampado(pdf, b, est, ya=None):
+    """`{categoría: {nombre: objeto}}` de lo que nombra el estampado `est` (degradados y patrones,
+    opacidades, sombras). `ya` = lo ya puesto en esa página (nombre → algo), para no repetirlo.
+
+    🔴 El mismo estampado se pega en CINCO lados (la pieza suelta, la hoja compartida, la hoja con
+    sello, la vista previa y la guía de la ficha): si el recurso falta en alguno, ese PDF nombra algo que no
+    existe y no se dibuja. TODO el que escriba un estampado pasa por acá."""
+    noms = set(_RX_RECURSO_TZ.findall(est or "")) - set(ya or ())
+    if not noms:
+        return {}
+    sub = {k: {n: v for n, v in ((b or {}).get(k) or {}).items() if n in noms} for k in ("_grads", "_gss", "_fms")}
+    out = {}
+    for cat, hecho in (("/Pattern", patterns_pdf(pdf, sub)), ("/ExtGState", extgstates_pdf(pdf, sub)),
+                       ("/XObject", formas_pdf(pdf, sub))):
+        if hecho is not None:
+            out[cat] = {str(k): v for k, v in hecho.items()}
+    return out
+
+
+def colocar_estampado(b, est, cm):
+    """El estampado `est` puesto en una hoja con la matriz `cm`: `(recursos, est)` (MAPA 830).
+
+    🔴 Un degradado o un patrón NO se mueve con el `cm` de la hoja: su matriz va siempre contra la PÁGINA.
+    Pegado tal cual, el nombre de cada prenda tomaba el pedazo de degradado de la punta de la mesa (de un
+    solo color, o corrido). Acá cada uno se lleva la colocación de SU prenda, con nombre propio."""
+    grads = {n: g for n, g in ((b or {}).get("_grads") or {}).items() if n in (est or "")}
+    if not grads:
+        return b, est
+    mtx = [float(x) for x in (cm.split()[:6] if isinstance(cm, str) else cm)]
+    nuevos = {}
+    for n, g in grads.items():
+        g2 = dict(g, m=[round(v, 6) for v in _m_mul([float(x) for x in g["m"]], mtx)])
+        n2 = _nombre_grad(g2)
+        nuevos[n2] = g2
+        est = est.replace(n + " ", n2 + " ")
+    return {"_grads": nuevos, "_gss": b.get("_gss"), "_fms": b.get("_fms")}, est
+
+
+def sumar_patterns(pdf, page_obj, b, est):
+    """Agrega a los /Resources de una página ya armada lo que usa su estampado."""
+    for cat, hecho in recursos_estampado(pdf, b, est).items():
+        res = page_obj.get("/Resources")
+        if res is None:
+            page_obj["/Resources"] = pikepdf.Dictionary({cat: pikepdf.Dictionary(hecho)})
+        elif cat in res:
+            for k, v in hecho.items():
+                res[cat][k] = v
+        else:
+            res[cat] = pikepdf.Dictionary(hecho)
 
 
 def _color_op(pl):
@@ -3333,7 +3836,7 @@ def extraer_personalizacion(path_arte, campos=None):
 # El nombre del memo en disco de la personalización: lo usan ESTE módulo y `servidor.py` (`_arte_calc`).
 # Va por archivo, no por versión del código: si cambia lo que devuelve, cambia el nombre. Hasta el
 # 2026-10-06 el servidor leía «personalizacion_v2» mientras el motor escribía «_v3» (dos memos).
-MEMO_PERSONALIZACION = "personalizacion_v6"   # v6: degradados, opacidad/fusion, punteado y la
+MEMO_PERSONALIZACION = "personalizacion_v7"   # v7: sombra difuminada, patrón y copias agrandadas · v6: degradados, opacidad/fusion, punteado y la
                                               # sombra del mismo color (v5: el CORRIMIENTO dx/dy)
 
 
@@ -4914,8 +5417,11 @@ def detectar_arte(path_arte, registro_molde, ancho_thumb=240, svgs=None, con_svg
         if not _rotulo:
             _cands = [(_t or "").strip() for _t in _txt_mesa
                       if len([ch for ch in (_t or "") if ch.isalpha()]) >= 3]
-            if _cands:
-                _rotulo = max(_cands, key=len)
+            # La línea que NOMBRA la pieza le gana a la más larga: en un dorso, el campo «NOMBRE»
+            # es más largo que «Dorso» y la mesa figuraba con el nombre del campo.
+            _dela = [t for t in _cands if nom_det and _norm_generico(t) == _norm_generico(nom_det)]
+            if _dela or _cands:
+                _rotulo = max(_dela or _cands, key=len)
         mesas.append({"mesa": i + 1, "w_cm": round(pr.width / CM, 1), "h_cm": round(pr.height / CM, 1),
                       "aspecto": (pr.width / pr.height) if pr.height else 1.0,
                       "tiene_diseno": bool(_mesa_tiene_diseno(doc_txt, i + 1)),
@@ -4993,13 +5499,7 @@ def validar_arte_separado(path_arte, registro_molde, carpeta_fuentes, mapeo, var
             checks.append({"nombre": "Todas las variantes tienen diseño", "ok": False, "aviso": True,
                            "detalle": "esas variantes saldrán sin diseño en esa pieza — " + "; ".join(sin_cubrir)})
 
-    _nr = apariencias_no_reproducibles(path_arte)
-    if _nr:
-        checks.append({"nombre": "Apariencias que no se pueden repetir", "ok": False, "aviso": True,
-                       "detalle": "el nombre/número va a salir sin eso: " + "; ".join(_nr)
-                                  + " — para que salga igual, en Illustrator pasá esa apariencia a "
-                                    "relleno, trazo o degradado (Objeto › Expandir apariencia no sirve: "
-                                    "deja de ser texto)"})
+    checks += _checks_apariencias(path_arte)
 
     fuera = [f"{p}→mesa {mapeo[p]}" for p in piezas if mapeo.get(p) and not (1 <= int(mapeo[p]) <= len(doc))]
     if fuera:
@@ -5071,7 +5571,7 @@ class _DocPerezoso:
             b = self._b
             b["cstream"].write((b["base_stream"] + self._est).encode())
             try:
-                sumar_patterns(b["out"], b["page"].obj, b)
+                sumar_patterns(b["out"], b["page"].obj, b, self._est)
             except Exception:
                 pass
             buf = io.BytesIO()
@@ -6537,30 +7037,71 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
                             c=" ni ".join(f"«{c}»" for c in _falta),
                             t=texto,
                             c2=("ese carácter" if len(_falta) == 1 else "esos caracteres")))
+                # el centro y la línea base del texto (también los usan el degradado y las copias agrandadas)
+                if mapeo_arte:
+                    cx_final = B + (W - aw_arte) / 2 + pl["cx"] * sp
+                    ty = B + (1 - pl["baseline_y"] / ha) * H
+                else:
+                    cx_final = pl["cx"] - x0m + B
+                    ty = Hp - (pl["baseline_y"] - y0m + B)
                 if _fiel:
                     # (x, y, x0, x1) del arte → coords de la pieza (posición + bordes del renglón).
                     _glifos = [(*_T(px, py), _T(ex0, py)[0], _T(ex1, py)[0]) for (px, py, ex0, ex1) in _bp]
                     _ops = fnom.ops_texto_fiel(texto, size, _glifos)
                 else:
-                    if mapeo_arte:
-                        cx_final = B + (W - aw_arte) / 2 + pl["cx"] * sp
-                        ty = B + (1 - pl["baseline_y"] / ha) * H
-                    else:
-                        cx_final = pl["cx"] - x0m + B
-                        ty = Hp - (pl["baseline_y"] - y0m + B)
                     _ops = fnom.ops_texto(texto, size, cx_final - fnom.ancho_texto(texto, size) / 2, ty)
                 _pas = pl.get("pasadas")
                 if _pas:
                     # PILA DE APARIENCIAS: se re-dibuja el texto una vez por cada pasada del arte,
                     # EN EL MISMO ORDEN → el color original queda atrás y cada capa de la apariencia
                     # (relleno y/o borde) encima, igual que Illustrator. Ver changelog 2026-07-16.
-                    for _p in _pas:
+                    _antx = fnom.ancho_texto(texto, size)
+                    _oxt = cx_final - _antx / 2.0                  # dónde arranca el texto
+                    _anem = _antx / size if size else 0.0          # su ancho, y el del arte, en «em»
+                    _aaem = float(pl.get("ancho") or 0.0) / float(pl.get("size") or 1.0)
+                    _k_txt = (sp if mapeo_arte else 1.0) * _k_lim
+
+                    def _lugar(q):
+                        # (escala, dx, dy) en puntos. Una copia AGRANDADA crece desde el CENTRO del
+                        # texto: con un nombre más largo arranca más a la izquierda que en el arte.
+                        e = 1.0 if _fiel else float(q.get("sc") or 1.0)
+                        dx = float(q.get("dx") or 0.0)
+                        if e != 1.0 and _aaem > 0.01:
+                            dx += (1.0 - e) * (_anem - _aaem) / 2.0
+                        return e, dx * size, float(q.get("dy") or 0.0) * size
+
+                    for _ip, _p in enumerate(_pas):
                         _c = _p["color"]
                         _vals = " ".join(f"{v:g}" for v in _c[1])
+                        if _p["t"] == "e":
+                            # 🌫️ sombra difuminada / resplandor: se calcula con ESTE nombre (MAPA 830)
+                            _cap = []
+                            for _q in _pas[_ip + 1:]:
+                                if _q["t"] == "e":
+                                    break
+                                if _q["t"] == "f" or _p.get("de") == "t":
+                                    _e, _qx, _qy = _lugar(_q)
+                                    _cap.append((_q["w"] * _k_txt / 2.0 if _q["t"] == "S" else 0.0, _qx, _qy, _e, _oxt, ty))
+                            import sombra_vector as _SV
+                            _fm = _SV.dibujar(_ops, _cap, float(_p["s"]) * size, float(_p.get("dx") or 0.0) * size,
+                                              float(_p.get("dy") or 0.0) * size)
+                            if _fm:
+                                _fm["color"] = f"{_vals} {_c[0]}"
+                                _nf = _nombre_forma(_fm)
+                                b.setdefault("_fms", {})[_nf] = _fm
+                                _gsf = ""
+                                if _p.get("gs"):
+                                    _ng = _nombre_gs(_p["gs"])
+                                    b.setdefault("_gss", {})[_ng] = _p["gs"]
+                                    _gsf = f"{_ng} gs\n"
+                                bloques.append(f"q {_gsf}{_nf} Do\nQ\n")
+                            continue
                         # Cada capa de la apariencia va en SU lugar: el corrimiento viene en
                         # fracción del tamaño, así que acompaña al texto cuando cambia de tamaño.
-                        _dx, _dy = float(_p.get("dx") or 0.0) * size, float(_p.get("dy") or 0.0) * size
+                        _esc, _dx, _dy = _lugar(_p)
                         _cm = f"1 0 0 1 {_dx:.4f} {_dy:.4f} cm\n" if (_dx or _dy) else ""
+                        if _esc != 1.0:
+                            _cm = f"{_esc:.5f} 0 0 {_esc:.5f} {_oxt * (1.0 - _esc) + _dx:.4f} {ty * (1.0 - _esc) + _dy:.4f} cm\n"
                         if _p.get("gs"):
                             # opacidad / modo de fusión del arte (MAPA 829)
                             _ng = _nombre_gs(_p["gs"])
@@ -6580,7 +7121,7 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
                                 try:
                                     _av = float(pl.get("ancho") or 0.0) / float(pl.get("size") or size or 1.0)
                                     _anv = (_an / size) if size else 0.0
-                                    if _av > 0.01 and _anv > 0.01:
+                                    if _av > 0.01 and _anv > 0.01 and _gr.get("estira", True):   # el patrón no se estira
                                         _f = _anv / _av
                                 except Exception:
                                     _f = 1.0
@@ -6591,10 +7132,10 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
                             else:
                                 bloques.append(f"q {_cm}{_vals} {_c[0]}\n{_ops}\nf\nQ\n")
                         else:
-                            _w = _p["w"] * (sp if mapeo_arte else 1.0) * _k_lim   # a la escala del texto
+                            _w = _p["w"] * _k_txt / _esc                      # a la escala del texto
                             _dsh = ""
                             if _p.get("d"):
-                                _ke = (sp if mapeo_arte else 1.0) * _k_lim
+                                _ke = _k_txt / _esc
                                 _ar = " ".join(f"{float(x) * _ke:g}" for x in _p["d"][0])
                                 _dsh = f"[{_ar}] {float(_p['d'][1]) * _ke:g} d "
                             bloques.append(f"q {_cm}{_vals} {_c[0].upper()}\n{_dsh}{_w:.3f} w 1 j 1 J\n{_ops}\nS\nQ\n")
@@ -6769,7 +7310,7 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
             return {"base": b, "estampado": estampado}
         stream = b["base_stream"] + estampado
         b["cstream"].write(stream.encode())
-        sumar_patterns(out, b["page"].obj, b)        # los degradados del nombre (MAPA 829)
+        sumar_patterns(out, b["page"].obj, b, estampado)   # degradados, opacidades y sombras del nombre
         buf = io.BytesIO()
         out.save(buf)
         # El documento de la pieza (lo que se coloca en la hoja de siempre) Y, aparte, la base y

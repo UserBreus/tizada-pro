@@ -287,7 +287,9 @@ export function detectarArte(mupdf, bytes, registro, anchoThumb = 240) {
         }
         if (!rotulo) {
           const cands = txtMesa.filter((t) => Array.from(t || '').filter(esLetraPy).length >= 3).map((t) => pyStrip(t || ''))
-          if (cands.length) rotulo = masLargaPy(cands)
+          // la línea que NOMBRA la pieza le gana a la más larga («NOMBRE» tapaba a «Dorso»)
+          const dela = cands.filter((t) => nomDet && normGenerico(t) === normGenerico(nomDet))
+          if (cands.length) rotulo = masLargaPy(dela.length ? dela : cands)
         }
         mesas.push({ mesa: i + 1, w_cm: pyRound(prW / CM, 1), h_cm: pyRound(prH / CM, 1),
                      tiene_diseno: !!mesaTieneDiseno(mupdf, pgTxt), rango, rotulo, nombre_detectado: nomDet,
@@ -384,6 +386,16 @@ const detalleFuentes = (requeridas, catalogo, alias) => {
     : 'FALTAN: ' + faltan.map(([n, u]) => `${n} (${u.join('/')})`).join(', ') }
 }
 
+/** El aviso (no frena) de los efectos del nombre/número que no se pueden copiar, para las dos
+ * validaciones: la clásica y la separada. Gemelo de `_checks_apariencias` (motor_pedido.py). */
+function checksApariencias(mupdf, doc) {
+  const nr = aparienciasNoReproducibles(mupdf, doc)
+  if (!nr.length) return []
+  return [{ nombre: 'Efectos del nombre/número que no se copian', ok: false, aviso: true,
+            detalle: nr.join('; ') + '. Podés seguir igual. Para que salga como en el arte, cambiá '
+                     + 'ese efecto en Illustrator (sin «Expandir apariencia»: el texto deja de ser texto)' }]
+}
+
 /**
  * `validar_arte(path_arte, path_plantilla, carpeta_fuentes)` (el arte CLÁSICO, con la estructura
  * del molde). `fuentes` = {catalogo, alias} como los da `/api/productos/<pid>/arte_contexto`.
@@ -451,6 +463,7 @@ export function validarArte(mupdf, bytesArte, bytesPlantilla, fuentes) {
     const nPers = Object.keys(pers).length
     checks.push({ nombre: 'Placeholders de personalización', ok: nPers > 0,
                   detalle: nPers ? `${nPers} mesas de espalda` : 'no encontrados (pedido sin texto/número)' })
+    checks.push(...checksApariencias(mupdf, da))
 
     return { aprobado: !!ok, checks, tintas: Object.fromEntries(tintas), fuentes_requeridas: requeridas,
              fuentes_faltantes: ordenarPy(faltan.map(([n]) => n)), personalizacion: pers }
@@ -500,14 +513,7 @@ export function validarArteSeparado(mupdf, bytes, registro, fuentes, mapeo, vari
       }
     }
 
-    const nr = aparienciasNoReproducibles(doc)
-    if (nr.length) {
-      checks.push({ nombre: 'Apariencias que no se pueden repetir', ok: false, aviso: true,
-                    detalle: 'el nombre/número va a salir sin eso: ' + nr.join('; ')
-                             + ' — para que salga igual, en Illustrator pasá esa apariencia a '
-                             + 'relleno, trazo o degradado (Objeto › Expandir apariencia no sirve: '
-                             + 'deja de ser texto)' })
-    }
+    checks.push(...checksApariencias(mupdf, doc))
 
     const fuera = piezas.filter((p) => mapeo[p] && !(1 <= Math.trunc(Number(mapeo[p])) && Math.trunc(Number(mapeo[p])) <= nDoc)).map((p) => `${p}→mesa ${mapeo[p]}`)
     if (fuera.length) {

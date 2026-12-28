@@ -336,7 +336,7 @@ async function _generarPedido(cuerpo, { rutaApi, avisar = null, cancelado = null
         })
         const rot = (md.rotaciones && md.rotaciones[pieza]) || 'ninguna'
         const tela = (md.asignacion_tela && md.asignacion_tela[pieza]) || (PIEZAS_RIB.has(pieza) ? 'RIB' : 'Principal')
-        items.push([tela, { w: r.w, h: r.h, base: { id: r.baseId }, estampado: r.estampado, pieza, talle: t,
+        items.push([tela, { w: r.w, h: r.h, base: { id: r.baseId }, estampado: r.estampado, rec: r.rec, pieza, talle: t,
                                  variante: pr.variante_clave || null, etiqueta: String(nro).padStart(2, '0'),
                                  _fila: Number.isInteger(pr._fila) ? pr._fila : null, _copias: pr._copias || 1,   // COPIA (MAPA 581)
                                  _grupo_mesa: Number.isInteger(pr._grupo_mesa) ? pr._grupo_mesa : null,   // TALLES POR MESA (MAPA 593)
@@ -395,7 +395,7 @@ async function _generarPedido(cuerpo, { rutaApi, avisar = null, cancelado = null
           }
           const rot = (md.rotaciones && md.rotaciones[pieza]) || 'ninguna'
           const tela = (md.asignacion_tela && md.asignacion_tela[pieza]) || (PIEZAS_RIB.has(pieza) ? 'RIB' : 'Principal')
-          items.push([tela, { w: r.w, h: r.h, base: bases.get(bk), estampado: r.estampado, pieza, talle: t,
+          items.push([tela, { w: r.w, h: r.h, base: bases.get(bk), estampado: r.estampado, rec: r.rec, pieza, talle: t,
                                    variante: pr.variante_clave || null, etiqueta: String(nro).padStart(2, '0'),
                                  _fila: Number.isInteger(pr._fila) ? pr._fila : null, _copias: pr._copias || 1,   // COPIA (MAPA 581)
                                  _grupo_mesa: Number.isInteger(pr._grupo_mesa) ? pr._grupo_mesa : null,   // TALLES POR MESA (MAPA 593)

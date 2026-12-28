@@ -505,14 +505,16 @@ const TAREAS = {
     const estampado = P.estamparPieza({ base, ph: phMesa, persona, talle, pieza, nro, variante: variante ?? null, grupo: grupo ?? null,
                                         etiqueta, fuente: abridor.abrir, alias: alias || {}, info: info || {},
                                         separado: !clasico, arteRect: clasico ? null : base.arteRect, reporte: rep })
-    if (rep) return { reporte: rep }             // el aviso de la planilla: sólo cuánto se achicó
-    const r = { baseId: kb, estampado, W: base.W, H: base.H, B: base.B, Hp: base.Hp, S: base.S, mesaA: base.mesaA,
+    if (rep) { P.sacarRecursos(base, ''); return { reporte: rep } }   // el aviso de la planilla: sólo cuánto se achicó
+    const r = { baseId: kb, estampado, rec: P.recursosDe(base, estampado), W: base.W, H: base.H, B: base.B, Hp: base.Hp, S: base.S, mesaA: base.mesaA,
                 w: base.W + 2 * base.B, h: base.Hp }
     if (salida === 'svg' || salida === 'pdf') {
       const pdf = PA.documentoPiezaCaminoA(mupdf, base, estampado)
+      P.sacarRecursos(base, '')
       if (salida === 'pdf') return { valor: { ...r, pdf }, transfer: [pdf.buffer] }
       r.svg = P.svgDePdf(mupdf, pdf)
     }
+    P.sacarRecursos(base, '')                    // la base vive entre prendas: lo del nombre viaja en `rec`
     return r
   },
   /** Suelta UN contexto del arte (el visor guarda los últimos; MAPA 675) con sus bases armadas. */
@@ -733,7 +735,7 @@ const TAREAS = {
     const estampado = P.estamparPieza({ base, ph, persona, talle, pieza, nro, variante, grupo, etiqueta,
                                         fuente: abridor.abrir, alias: alias || {}, info: info || {}, reporte: rep })
     if (rep) return { reporte: rep }             // el aviso de la planilla: sólo cuánto se achicó
-    const r = { baseStream: base.baseStream, clip: base.clip, estampado, W: base.W, H: base.H, B: base.B, Hp: base.Hp, S, nom: base.nom,
+    const r = { baseStream: base.baseStream, clip: base.clip, estampado, rec: P.recursosDe(base, estampado), W: base.W, H: base.H, B: base.B, Hp: base.Hp, S, nom: base.nom,
                 w: base.W + 2 * base.B, h: base.Hp }
     if (salida === 'svg' || salida === 'pdf') {
       const pdf = P.documentoPieza(mupdf, d, pagina, base, estampado)
@@ -799,6 +801,7 @@ const TAREAS = {
           const rd = out.newDictionary(), xd = out.newDictionary()
           for (const [n, o] of xs) xd.put(n, o)
           rd.put('XObject', xd)
+          P.ponerRecursos(out, rd, r.rec)        // degradados, opacidades y sombras del nombre
           out.insertPage(out.countPages(), out.addPage([0, 0, w, h], 0, rd, contenido))
           res.push({ pagina: out.countPages() - 1, w, h, wr: r.w, hr: r.h })   // wr/hr: la medida que se rotula
         } catch (e) {

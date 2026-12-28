@@ -2031,12 +2031,14 @@
         "Lo programado ya viajó: cambios locales posteriores no lo modifican.",
         "El servidor corre en prioridad NORMAL: `__main__` la pide (`SetPriorityClass`, tipos de 64 bits declarados) y la tarea del publicado lleva `<Priority>5</Priority>`; el Programador de tareas la deja por debajo de lo normal y con la CPU ocupada el servidor se arrastraba (MAPA 685).",
         "`/api/actualizacion/log` acepta el token O una sesión iniciada (la pantalla Registro del sistema no tiene el token); sin usuarios sólo en el taller (MAPA 754).",
-        "Ningún sandbox/contrato puede llegar al publicado: `config_publicacion` usa la carpeta REAL del repo; reemplazarla al aislar (MAPA 786)."
+        "Ningún sandbox/contrato puede llegar al publicado: `config_publicacion` usa la carpeta REAL del repo; reemplazarla al aislar (MAPA 786).",
+        "La clave de publicar (`empaquetar.config_publicacion`, datos/publicacion.json) se genera UNA vez: se escribe sólo si falta algo, de forma atómica, y si el archivo está pero no se lee se CORTA (nunca inventar otra: el publicado rechazaría las actualizaciones)."
       ],
       "cicatrices": [
         "MAPA 685: `/api/salud` tardaba 26 s con un `cargo build` ajeno: el servidor estaba en BelowNormal (heredado del Programador de tareas).",
         "MAPA 754: desde la auditoría 2026-09-14 el log del ayudante pedía SÓLO el token y la pantalla daba 403 siempre: nunca se vio.",
-        "MAPA 786: el sandbox del inspector leía `datos/publicacion.json` REAL (`empaquetar.config_publicacion` no mira TIZADA_DATOS) y podía publicar a internet; ahora el sandbox lo reemplaza y rechaza las escrituras de /api/publicacion/."
+        "MAPA 786: el sandbox del inspector leía `datos/publicacion.json` REAL (`empaquetar.config_publicacion` no mira TIZADA_DATOS) y podía publicar a internet; ahora el sandbox lo reemplaza y rechaza las escrituras de /api/publicacion/.",
+        "MAPA 831: cada paquete (también el de los contratos) reescribía datos/publicacion.json con open(\"w\"), y una lectura fallida generaba una clave nueva."
       ],
       "contratos": [
         "verificar_publicacion_y_procesos.py",
@@ -5360,7 +5362,8 @@
         "Al cargar el arte del pedido, la validación es la de la VARIABLE (igual que el mapeo a mano).",
         "En CONFIGURACIÓN (`activoTab !== 'pedidos'`) nada toca el arte del pedido en la PC: el mapeo/validación son del «principal» del molde (MAPA 775).",
         "La firma del motor (`motorDe`) sólo lleva lo que el HILO guarda (sellos, editables, objetos, fuentes…); nunca lo que viaja en cada pedido (el mapeo).",
-        "`datosPlanPc` manda como `auto` lo MISMO que muestra el paso Arte sin nada asignado (`autoDe`: automático por nombre → mapeo fijo del molde → sugerencias de la detección): si no, la pieza se ve con diseño y sale en blanco / la tizada no se genera."
+        "`datosPlanPc` manda como `auto` lo MISMO que muestra el paso Arte sin nada asignado (`autoDe`: automático por nombre → mapeo fijo del molde → sugerencias de la detección): si no, la pieza se ve con diseño y sale en blanco / la tizada no se genera.",
+        "El mapeo fijo del molde sólo vale para mesas que ESTE arte tiene (preparar.js ↔ _subir_arte_analizar, mapeoFijoQueEntra, autoDe). El motor NO saltea en silencio una mesa inexistente: la pieza saldría en blanco sin aviso."
       ],
       "cicatrices": [
         "MAPA 758: dos personas, mismo molde + «JUGADOR»: la carpeta `entrada/<pid>/disenos/jugador/` era la misma → al rehacer la tizada salía el arte de la otra.",
@@ -5382,7 +5385,9 @@
         "MAPA 776: `_arte_version_nueva` aceptaba un PDF en blanco con las mismas medidas → además pide las mismas capas propias (OCG no «Editable») y ninguna mesa con dibujo vacía.",
         "MAPA 777: la firma de `motorDe` (previa.js) incluía `d.mapeo` → cada mapeo guardado en la PC cerraba el hilo con la vista previa en curso y la pieza quedaba con el arte crudo («10 / NOMBRE») hasta F5. El mapeo NO va en la firma: viaja en cada pedido (`mapeoArte`).",
         "MAPA 778: en «Asignar telas» el visor apagaba la vista previa (`pv` con `!telaModo`) y mostraba el arte crudo; ahora la vista previa va con el color de la tela encima.",
-        "MAPA 804: la Bandera a medida mostraba «Frente ✓» por la sugerencia, al plan iba `auto: {}` → `mapeo_arte: null` → «la tizada la genera tu computadora: recargá…» (409)."
+        "MAPA 804: la Bandera a medida mostraba «Frente ✓» por la sugerencia, al plan iba `auto: {}` → `mapeo_arte: null` → «la tizada la genera tu computadora: recargá…» (409).",
+        "MAPA 831: mapeo fijo a la mesa 8 con un arte de 6 → «cannot find page 8 in page tree» en el visor (`verificar_navegador_arte.py` lo prueba con la mesa 999).",
+        "MAPA 832: el rótulo de la mesa era la línea MÁS LARGA y el dorso figuraba «NOMBRE»; manda la línea que nombra la pieza (`detectar_arte` ↔ `detectarArte`)."
       ],
       "contratos": [
         "verificar_arte_en_pc.py"
@@ -6124,7 +6129,7 @@
     {
       "id": "apariencias",
       "nombre": "Pila de Apariencias del texto (Illustrator/Corel)",
-      "que": "El nombre y el número salen con la MISMA apariencia que el arte: una PILA de pasadas (rellenos y trazos, en orden), DÓNDE va cada una (sombra dura / relieve) y, desde la 829, su DEGRADADO, su OPACIDAD y su MODO DE FUSIÓN. Lo que no se puede repetir se avisa en el paso Arte.",
+      "que": "El nombre y el número salen con la MISMA apariencia que el arte: una PILA de pasadas (rellenos y trazos, en orden), DÓNDE va cada una (sombra dura / relieve), su DEGRADADO, OPACIDAD y FUSIÓN (829) y su SOMBRA DIFUMINADA / RESPLANDOR, COPIAS AGRANDADAS, PATRÓN y TINTA PLANA (830), todo en vector y solo. Lo que no se puede repetir se avisa en el paso Arte.",
       "archivos": [
         "motor_pedido.py",
         "frontend/src/motor/arte/personalizacion.js",
@@ -6134,7 +6139,12 @@
         "frontend/src/motor/pieza/base.js",
         "frontend/src/motor/pieza/caminoA.js",
         "frontend/src/motor/hoja/componer.js",
-        "frontend/src/motor/arte/mapeo.js"
+        "frontend/src/motor/arte/mapeo.js",
+        "sombra_vector.py",
+        "frontend/src/motor/arte/sombra.js",
+        "aplanar_rip.py",
+        "frontend/src/motor/rip/aplanar.js",
+        "verificar_apariencias.py"
       ],
       "anclas": [
         [
@@ -6186,16 +6196,76 @@
           "export function aparienciasNoReproducibles"
         ],
         [
-          "frontend/src/motor/pieza/base.js",
-          "export function patternsDeBase"
+          "frontend/src/motor/pieza/estampar.js",
+          "export function nombreGrad"
         ],
         [
           "frontend/src/motor/pieza/base.js",
-          "export function extGStatesDeBase"
+          "function patternsDeBase"
+        ],
+        [
+          "frontend/src/motor/pieza/base.js",
+          "function extGStatesDeBase"
+        ],
+        [
+          "frontend/src/motor/pieza/base.js",
+          "function formasDeBase"
+        ],
+        [
+          "frontend/src/motor/pieza/base.js",
+          "export function recursosDe"
+        ],
+        [
+          "frontend/src/motor/pieza/base.js",
+          "export function ponerRecursos"
+        ],
+        [
+          "motor_pedido.py",
+          "def recursos_estampado("
+        ],
+        [
+          "motor_pedido.py",
+          "def colocar_estampado("
+        ],
+        [
+          "motor_pedido.py",
+          "def formas_pdf("
+        ],
+        [
+          "motor_pedido.py",
+          "def _patron_de("
+        ],
+        [
+          "motor_pedido.py",
+          "def _tinta_cmyk("
         ],
         [
           "frontend/src/motor/pieza/estampar.js",
-          "export function nombreGrad"
+          "export function colocarEstampado"
+        ],
+        [
+          "sombra_vector.py",
+          "def medir("
+        ],
+        [
+          "sombra_vector.py",
+          "def dibujar("
+        ],
+        [
+          "frontend/src/motor/arte/sombra.js",
+          "export function medir"
+        ],
+        [
+          "frontend/src/motor/arte/sombra.js",
+          "export function dibujar"
+        ],
+        [
+          "aplanar_rip.py",
+          "/TizadaGrupo"
+        ],
+        [
+          "frontend/src/motor/rip/aplanar.js",
+          "TizadaGrupo"
         ]
       ],
       "palabras": [
@@ -6212,7 +6282,12 @@
         "fusión",
         "multiplicar",
         "patrón",
-        "punteado"
+        "punteado",
+        "difuminada",
+        "resplandor",
+        "pantone",
+        "tinta",
+        "desenfoque"
       ],
       "reglas": [
         "La pasada guarda COLOR, GROSOR y CORRIMIENTO (`dx`/`dy`). El corrimiento va en FRACCIÓN DEL TAMAÑO (em), nunca en puntos: así acompaña al texto cuando cambia de tamaño. Al dibujar: `1 0 0 1 dx*size dy*size cm` adentro del `q`/`Q` de esa pasada.",
@@ -6222,26 +6297,37 @@
         "Verificar con el arte REAL del usuario y con los dos motores: `py -I scratchpad/leer_apariencias.py <arte>` (Python) y `node frontend/src/motor/pruebas/arte.mjs <arte> <registro.json> <salida.json>` (navegador). Tienen que dar lo mismo.",
         "Los Form XObject se expanden EN LÍNEA (`_insts_planas` / `instsPlanas`) con su `/Matrix` y sus recursos renombrados con prefijo en UNA bolsa: si no, el texto con opacidad o fusión (que Illustrator mete en un form con `/Group /Transparency`) no se lee y se pierde el CMYK exacto.",
         "La opacidad de un GRUPO se MULTIPLICA con la de adentro, no se pisa: Illustrator pone el `/ca 0.5` AFUERA del form y adentro deja `/ca 1`. Por eso al expandir un form con `/Group` se emite la marca propia `TZgrupo` y dentro de ella los `gs` multiplican.",
-        "Un degradado o una opacidad que el estampado nombra (`/TZG…`, `/TZS…`) TIENE que materializarse como recurso de la página: `sumar_patterns` / `patternsDeBase` + `extGStatesDeBase` en los CUATRO sitios (pieza suelta, camino A, hoja del navegador y `hoja_pike.py`). Si falta, el texto no se dibuja.",
         "Una pasada nueva se reconoce porque el texto VUELVE ATRÁS (el origen del `Tj` retrocede sobre el eje del renglón), no por el color: así la sombra del MISMO color no se deduplica.",
-        "El nombre del recurso se deriva de sus valores con FNV-1a de 32 bits (no sha1: en el navegador no hay sha1 síncrono) y tiene que dar IGUAL en los dos motores → los números se redondean a 6 decimales (mupdf da float32, pikepdf el decimal exacto)."
+        "El nombre del recurso se deriva de sus valores con FNV-1a de 32 bits (no sha1: en el navegador no hay sha1 síncrono) y tiene que dar IGUAL en los dos motores → los números se redondean a 6 decimales (mupdf da float32, pikepdf el decimal exacto).",
+        "Todo recurso que el estampado nombra (`/TZG…` degradado o patrón, `/TZS…` opacidad, `/TZF…` sombra) sale de UN solo lugar: `recursos_estampado` ↔ `recursosDe`/`ponerRecursos`. TODO el que pegue un estampado (pieza, hoja, sello, vista previa, guía de la ficha) pasa por ahí; si falta, no se dibuja.",
+        "La matriz de un `/Pattern` va contra la PÁGINA: no la mueve el `cm`. Quien coloque un estampado en otro lado llama ANTES a `colocar_estampado` ↔ `colocarEstampado`.",
+        "La sombra difuminada se MIDE comparando la foto del arte con la forma del texto y se dibuja en VECTOR. Nunca copiar la foto (tiene la forma de otro nombre) ni rasterizar.",
+        "La sombra es un grupo de transparencia con la marca `/TizadaGrupo`: el aplanado para el RIP no le puede sacar el `/Group`.",
+        "Lo que no se puede copiar SIEMPRE avisa (`apariencias_no_reproducibles` ↔ `aparienciasNoReproducibles`); lo que se copia NO avisa."
       ],
       "cicatrices": [
         "MAPA 828: «no reconoce las apariencias, sólo trazos». La pila guardaba color y grosor pero NUNCA la geometría, y todas las pasadas se dibujaban con los mismos `ops`: en un arte con sombra dura (el mismo texto dos veces con un `Td` en el medio) el blanco de arriba tapaba el naranja de abajo y quedaban 0 px visibles.",
         "MAPA 828: una prueba que no reproduce el mecanismo real no prueba nada. Antes de darla por buena hay que verla FALLAR con el bug puesto (sin corrimiento: 0 px de naranja; con corrimiento: 18.123 px).",
-        "MAPA 828.b: todavía NO se leen degradados/patrones (`sh`, `/Pattern`), opacidad y fusión (`gs` con `/ca` `/CA` `/BM`), efectos rasterizados (`Do`), el contorno exportado como trazados rellenos (`f`/`f*`/`F`: el extractor sólo escucha `S`/`s`/`B`), la escala propia de una capa, y dos pasadas del MISMO color corridas (se deduplican).",
         "2026-12-28: el degradado y el patrón hacían salir el nombre NEGRO (`scn /P0` no da números y `color` quedaba en 0). Se resuelve el `/Pattern`; el color del primer paro va además a `colorn` para el camino viejo.",
         "2026-12-28: `recorrerMesa` devolvía `res` y adentro de `pasadasPersonalizable` ya había un `const res = {}` acumulador → shadowing y TODAS las pasadas quedaron en 0. Se desestructura como `res: recursos`.",
-        "2026-12-28: Illustrator NO exporta el punteado del texto como `d`: dibuja cada guión como un trazado. Ese caso sigue saliendo pleno y no se puede detectar sin falsos positivos."
+        "2026-12-28: Illustrator NO exporta el punteado del texto como `d`: dibuja cada guión como un trazado. Ese caso sigue saliendo pleno y no se puede detectar sin falsos positivos.",
+        "MAPA 830: el degradado de la 829 se veía bien en la pieza suelta y caía corrido en la HOJA (cada nombre tomaba otro pedazo). Se probó suelto y se dio por bueno: hay que mirar la hoja con piezas GIRADAS.",
+        "MAPA 830: un Pantone (`/Separation`) se leía como gris y el nombre salía BLANCO; un degradado de tres tintas, como RGB.",
+        "MAPA 830: el aplanado le sacaba el grupo a la sombra y salía mucho más oscura que en el arte.",
+        "MAPA 830: la 829 decía que el desenfoque avisaba y no era cierto: el aviso se afirma sólo si se lo vio saltar.",
+        "PENDIENTE (830): el camino B (molde con el diseño adentro) tiene su propio lector y no toma degradado, opacidad, sombra ni patrón, y no avisa.",
+        "MAPA 830: `verificar_apariencias.py copias` dio VERDE sin estampar una letra (la capa no se llamaba «nombre» y la prenda no traía ese campo): dos piezas vacías también son iguales. Se vio mirando la imagen. Ahora compara contra la misma prenda sin nombre."
       ],
       "contratos": [
+        "verificar_apariencias.py",
         "verificar_navegador_arte.py",
         "verificar_color_nativo_cid.py",
         "verificar_personalizacion_con_diseno.py"
       ],
       "mapa": [
         828,
-        829
+        829,
+        830
       ],
       "conexiones": [
         "camino-a",

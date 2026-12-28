@@ -66,7 +66,8 @@
 //   alto de cada página (cm, redondeado a 1 decimal como `round(x, 1)` de Python).
 
 import { guardarPdf } from '../pdf/guardar.js'
-import { patternsDeBase, extGStatesDeBase } from '../pieza/base.js'
+import { recursosDe, ponerRecursos } from '../pieza/base.js'
+import { colocarEstampado } from '../pieza/estampar.js'
 import { pyFixed, pyRound } from '../py.js'
 
 export const CM = 72 / 2.54
@@ -358,8 +359,7 @@ export function componerHoja(mupdf, entrada) {
     const uu = Math.max(1, Math.ceil(Math.max(anchoPag, altoPag) / 14400.0))
     const s = 1.0 / uu
     const partes = []
-    const gradsPag = new Map()     // degradados de las piezas de esta página
-    const gssPag = new Map()       // y sus opacidades / modos de fusión
+    const recPag = {}              // lo que nombran los estampados de esta página (degradados, sombras…)
     const usados = new Set()
     for (const c of hoja) {
       const pz = c.pieza
@@ -374,12 +374,11 @@ export function componerHoja(mupdf, entrada) {
       // que ponerlo, o lo que la pieza dibujara un pelo afuera de su caja saldría en la hoja.
       partes.push(bytesLatin1(`q\n${mtx}\n0 0 ${num(W)} ${num(H)} re\nW\nn\n`))
       partes.push(bytesLatin1(remapear(b.baseStream, r)))
-      const est = pz.estampado || ''
+      const [recPz, est] = colocarEstampado(pz.rec || b, pz.estampado || '', mtx)
       if (est) partes.push(bytesLatin1(est))
-      // los degradados del nombre/número de ESTA pieza (MAPA 829): sin el recurso, el
-      // `scn /TZG…` del estampado apunta a lo que no existe y el texto no se dibuja.
-      if (b && b._grads) { for (const [k, v] of Object.entries(b._grads)) gradsPag.set(k, v) }
-      if (b && b._gss) { for (const [k, v] of Object.entries(b._gss)) gssPag.set(k, v) }
+      // lo que nombra el estampado de ESTA prenda (MAPA 829/830): viaja con la pieza (`rec`) o en su base
+      const rec = recursosDe(recPz, est)
+      if (rec) for (const [k, v] of Object.entries(rec)) recPag[k] = Object.assign(recPag[k] || {}, v)
       partes.push(bytesLatin1('Q\n'))
     }
     // las líneas punteadas entre talles (MAPA 710): `cortes[i]` es de la i-ésima mesa NO vacía
@@ -395,7 +394,7 @@ export function componerHoja(mupdf, entrada) {
     pg.put('Contents', out.addStream(concatenar(partes), out.newDictionary()))
     const ref = out.addObject(pg)
     out.insertPage(out.countPages(), ref)
-    porPagina.push([ref, usados, gradsPag, gssPag])
+    porPagina.push([ref, usados, recPag])
     alturasCm.push(pyRound(altoPag / CM, 1))
     consumoCm += altoPag / CM
     if (progreso) progreso('escribir el PDF', `mesa ${alturasCm.length}`, null)
@@ -403,19 +402,12 @@ export function componerHoja(mupdf, entrada) {
   // Cada página con SU PROPIA tabla de recursos (los streams se comparten; lo que se repite es la
   // lista de nombres): el aplanado limpia los huérfanos página por página, y con una tabla
   // compartida la limpieza de la primera se llevaría los dibujos que usan las otras.
-  for (const [ref, usados, grads, gss] of porPagina) {
+  for (const [ref, usados, recPag] of porPagina) {
     const tabla = out.newDictionary()
     for (const nm of [...usados].sort()) tabla.put(nm.slice(1), xobjs.get(nm))
     const res = out.newDictionary()
     res.put('XObject', tabla)
-    if (grads && grads.size) {
-      const pats = patternsDeBase(out, { _grads: Object.fromEntries(grads) })
-      if (pats) res.put('Pattern', pats)
-    }
-    if (gss && gss.size) {
-      const eg = extGStatesDeBase(out, { _gss: Object.fromEntries(gss) })
-      if (eg) res.put('ExtGState', eg)
-    }
+    ponerRecursos(out, res, recPag)
     ref.put('Resources', res)
   }
   if (perfil) embeberPerfil(out, perfil)

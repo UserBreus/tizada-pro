@@ -7527,7 +7527,8 @@ def _subir_arte_analizar(destino, plantilla, f, sub):
             mapeo = dict(auto)
             usadas = set(mapeo.values())
             for pieza, mesa in _fijo.items():
-                if pieza not in mapeo and mesa not in usadas:
+                # una mesa que ESTE arte no tiene no se asigna (gemelo: `arte/preparar.js`, MAPA 831)
+                if pieza not in mapeo and mesa not in usadas and 1 <= mesa <= len(det.get("mesas") or []):
                     mapeo[pieza] = mesa
                     usadas.add(mesa)
             # REGLA mapeo-por-variable: el mapeo se guarda POR VARIABLE (cada una recibe su
@@ -7940,7 +7941,8 @@ def _piezas_base_clave(pid, sub, prod, mapeo, edit_cfg, edit_tam, variante, tall
     # v18 (2026-09-22): la cruz de proceso lleva halo blanco.
     # v17 (2026-09-22): la personalización hereda el trazo vigente y el camino B anota el borde de
     # glifo del nombre/número → las piezas dibujadas antes salían sin ese borde.
-    return ["v20", _es_camino_b(pid), _vd,
+    # v21 (2026-12-28): sombra difuminada, resplandor, patrón y copias agrandadas (MAPA 830).
+    return ["v21", _es_camino_b(pid), _vd,
             _mt(_ruta_entrada("plantilla.ai", pid)), _mt(_ruta_entrada("arte.ai", pid, sub=sub)),
             # ⚠️ Los reemplazos son DEL PEDIDO (2026-08-21): si la clave siguiera firmando los del
             # molde, cambiar de fuente en el pedido serviría el render cacheado con la anterior.

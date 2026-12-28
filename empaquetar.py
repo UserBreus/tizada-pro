@@ -89,18 +89,26 @@ def config_publicacion():
     (pedido explícito: «no voy a hacer más eso de copiar y pegar»). Nunca va al repositorio."""
     import secrets
     ruta = os.path.join(AQUI, "datos", "publicacion.json")
+    # 🔴 LA CLAVE NO SE INVENTA DE NUEVO NI SE REESCRIBE PORQUE SÍ (MAPA 831): si el archivo está y no se
+    # puede leer, se corta. Antes seguía de largo con una clave NUEVA, y el publicado (que tiene la vieja)
+    # habría rechazado todas las actualizaciones. Se escribe sólo si faltaba algo, y de forma atómica.
     cfg = {}
-    try:
-        with open(ruta, encoding="utf-8") as fh:
-            cfg = json.load(fh)
-    except Exception:
-        pass
+    if os.path.exists(ruta):
+        try:
+            with open(ruta, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except Exception as e:
+            raise SystemExit(f"[ERROR] no se pudo leer {ruta} ({e}). Ahí está la clave del servidor publicado: "
+                             "no se genera otra. Revisá ese archivo y volvé a probar.")
+    antes = dict(cfg)
     if not cfg.get("token"):
         cfg["token"] = secrets.token_hex(32)
     cfg.setdefault("url", "https://administracionuser.uy/Tizadapro")
-    os.makedirs(os.path.dirname(ruta), exist_ok=True)
-    with open(ruta, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=1)
+    if cfg != antes:
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        with open(ruta + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=1)
+        os.replace(ruta + ".tmp", ruta)
     return cfg
 
 

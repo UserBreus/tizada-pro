@@ -37,6 +37,9 @@ export function prepararReplay(mupdf, doc, pagina, cacheXO = null, claveDe = nul
       ops.push(ins)
     }
     const res = obj.getInheritable('Resources')
+    // 🔴 OPACIDAD / MODO DE FUSIÓN en la página (MAPA 830): el repetidor pinta todo pleno. Esa hoja se
+    // dibuja por el camino de siempre — sin esto la vista mostraba el nombre al 50 % como si fuera pleno.
+    if (ops.some((ins) => ins.op === 'gs' && conTransparencia(res, ins.args[0]))) return null
     const xobjs = new Map()
     const xo = res && !res.isNull() ? res.get('XObject') : null
     if (xo && !xo.isNull() && xo.isDictionary()) {
@@ -69,6 +72,20 @@ export function prepararReplay(mupdf, doc, pagina, cacheXO = null, claveDe = nul
   } finally {
     page.destroy()
   }
+}
+
+/** ¿Ese `gs` pone opacidad, máscara o un modo de fusión de verdad? */
+function conTransparencia(res, nombre) {
+  try {
+    const g = res.get('ExtGState').get(nombre.n)
+    if (!g || g.isNull()) return false
+    for (const k of ['ca', 'CA']) { const v = g.get(k); if (v && !v.isNull() && v.asNumber() < 1) return true }
+    const sm = g.get('SMask')
+    if (sm && !sm.isNull() && sm.isDictionary()) return true
+    let bm = g.get('BM')
+    if (bm && !bm.isNull() && bm.isArray()) bm = bm.get(0)
+    return !!bm && !bm.isNull() && !['Normal', 'Compatible'].includes(bm.asName())
+  } catch { return true }
 }
 
 /** Huella de un Form XObject (su contenido crudo + caja + matriz): dos iguales dan la misma lista. */

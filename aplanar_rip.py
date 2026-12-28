@@ -468,6 +468,12 @@ def _aplanar_un_nivel(pdf, page, _hechos, _listos=None):
                 _id = None
             if _id is not None and (_id in _hechos or (_listos is not None and _id in _listos)):
                 continue
+            if xo.get("/TizadaGrupo") is not None:
+                # 🔴 La SOMBRA DIFUMINADA del nombre/número (MAPA 830): la página la pinta bajo su
+                # opacidad y modo de fusión, que valen para el grupo ENTERO. Sin el `/Group`, los
+                # niveles de adentro pisan esa opacidad y la sombra sale mucho más oscura. La armó el
+                # motor (`formas_pdf`): sin capas, sin textos, sin dibujos adentro → nada que sanear.
+                continue
             if xo.get("/TizadaBase") is not None and "/XObject" not in (xo.get("/Resources") or {}):
                 # Base de la hoja compartida: nace de una página desplegada, sin marcadores de
                 # capa y con las fuentes declaradas (contrato del desplegado). Parsear sus

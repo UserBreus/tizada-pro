@@ -9,7 +9,8 @@
 // `faltantes` y `prestados`.
 import { pyFixed, pyG, pyRound } from '../py.js'
 import { normNombre, normGenerico } from '../nombres.js'
-import { mMul } from '../arte/personalizacion.js'
+import { mMul, fnv1a } from '../arte/personalizacion.js'
+import { dibujar } from '../arte/sombra.js'
 export { normNombre, normGenerico }
 import { MM, CM } from './base.js'
 
@@ -444,6 +445,7 @@ export function anclaEtiqueta(cont, posicion, sizePt) {
 // ─── NOMBRE DEL RECURSO DEL DEGRADADO (gemelo de `_nombre_grad` en motor_pedido.py) ───────────
 function canonGrad(deg) {
   const g = (v) => pyG(Number(v))
+  if (deg.pat !== undefined) return `pat|${deg.m.map(g).join(',')}|${deg.h}`    // copiado entero (MAPA 830)
   const fn = (d) => (d.t === 2)
     ? `2(${(d.c0 || []).map(g).join(',')};${(d.c1 || []).map(g).join(',')};${g(d.n ?? 1)})`
     : `3(${(d.fns || []).map(fn).join('|')};${(d.bounds || []).map(g).join(',')};${(d.enc || []).map(g).join(',')})`
@@ -451,18 +453,36 @@ function canonGrad(deg) {
          `${deg.ext[0] ? '1' : '0'}${deg.ext[1] ? '1' : '0'}|${(deg.m || []).map(g).join(',')}|${fn(deg.fn)}`
 }
 
-function fnv1a(txt) {
-  const bytes = new TextEncoder().encode(txt)
-  let h = 0x811C9DC5
-  for (const b of bytes) h = Math.imul(h ^ b, 0x01000193) >>> 0
-  return h.toString(16).padStart(8, '0')
-}
-
 export function nombreGrad(deg) { return '/TZG' + fnv1a(canonGrad(deg)) }
+
+/**
+ * El estampado puesto en una hoja con la matriz `cm` (texto «a b c d e f cm»): `[recursos, estampado]`.
+ * 🔴 Un degradado o un patrón NO se mueve con el `cm` de la hoja: su matriz va contra la PÁGINA. Cada uno
+ * se lleva la colocación de SU prenda, con nombre propio (gemelo de `colocar_estampado`, MAPA 830).
+ */
+export function colocarEstampado(rec, est, cm) {
+  const grads = Object.entries((rec || {})._grads || {}).filter(([n]) => est.includes(n))
+  if (!grads.length) return [rec, est]
+  const mtx = cm.split(/\s+/).slice(0, 6).map(Number)
+  const nuevos = {}
+  let sal = est
+  for (const [n, g] of grads) {
+    const g2 = { ...g, m: mMul(g.m.map(Number), mtx).map((v) => pyRound(v, 6)) }
+    const n2 = nombreGrad(g2)
+    nuevos[n2] = g2
+    sal = sal.split(n + ' ').join(n2 + ' ')
+  }
+  return [{ _grads: nuevos, _gss: rec._gss, _fms: rec._fms }, sal]
+}
 
 /** Nombre del recurso de opacidad/fusión (gemelo de `_nombre_gs`). */
 export function nombreGs(g) {
   return '/TZS' + fnv1a(`${g.ca ?? 1}|${g.CA ?? 1}|${g.bm ?? ''}`)
+}
+
+/** Nombre de una sombra dibujada, derivado de lo que dibuja (gemelo de `_nombre_forma`). */
+export function nombreForma(f) {
+  return '/TZF' + fnv1a(`${f.color}|${f.niveles.map(([a, t]) => `${pyG(Number(a))}:${t}`).join('|')}`)
 }
 
 const colorCmyk = (vals, op) => vals.slice(0, 4).map((v) => pyG(Number(v))).join(' ') + ' ' + op
@@ -572,31 +592,72 @@ export function estamparPieza({ base, ph, persona, talle, pieza, nro, variante =
         throw new Error(`La tipografía «${fps}» no puede estampar ${c} de «${texto}», y la predeterminada tampoco. Sacá ${falta.length === 1 ? 'ese carácter' : 'esos caracteres'} del texto.`)
       }
       let ops
-      let cxFinal = 0, ty = 0      // también los usa el degradado (más abajo)
+      let cxFinal, ty              // el centro y la línea base (también los usan el degradado y las copias)
+      if (separado) {
+        cxFinal = B + (W - awArte) / 2 + pl.cx * sp
+        ty = B + (1 - pl.baseline_y / ha) * H
+      } else {
+        cxFinal = pl.cx - x0m + B
+        ty = Hp - (pl.baseline_y - y0m + B)
+      }
       if (fiel) {
         // (x, y, x0, x1) del arte → coords de la pieza (posición + bordes del renglón)
         const glifos = bp.map(([px, py, ex0, ex1]) => [...T(px, py), T(ex0, py)[0], T(ex1, py)[0]])
         ops = fnom.opsTextoFiel(texto, size, glifos)
       } else {
         // texto plano centrado en el placeholder (en el camino B `baseline_pts` siempre está vacío)
-        if (separado) {
-          cxFinal = B + (W - awArte) / 2 + pl.cx * sp
-          ty = B + (1 - pl.baseline_y / ha) * H
-        } else {
-          cxFinal = pl.cx - x0m + B
-          ty = Hp - (pl.baseline_y - y0m + B)
-        }
         ops = fnom.opsTexto(texto, size, cxFinal - fnom.anchoTexto(texto, size) / 2, ty)
       }
       const pas = pl.pasadas
       if (pas && pas.length) {
-        for (const p of pas) {
+        const anTx = fnom.anchoTexto(texto, size)
+        const oxT = cxFinal - anTx / 2.0                     // dónde arranca el texto
+        const anEm = size ? anTx / size : 0.0                // su ancho, y el del arte, en «em»
+        const aaEm = Number(pl.ancho || 0.0) / Number(pl.size || 1.0)
+        const kTxt = (separado ? sp : 1.0) * kLim
+        // (escala, dx, dy) en puntos. Una copia AGRANDADA crece desde el CENTRO del texto (ver Python)
+        const lugar = (q) => {
+          const e = fiel ? 1.0 : Number(q.sc || 1.0)
+          let dx = Number(q.dx || 0.0)
+          if (e !== 1.0 && aaEm > 0.01) dx += (1.0 - e) * (anEm - aaEm) / 2.0
+          return [e, dx * size, Number(q.dy || 0.0) * size]
+        }
+        for (let ip = 0; ip < pas.length; ip++) {
+          const p = pas[ip]
           const c = p.color
           const vals = c[1].map((v) => pyG(Number(v))).join(' ')
+          if (p.t === 'e') {
+            // 🌫️ sombra difuminada / resplandor: se calcula con ESTE nombre (MAPA 830)
+            const cap = []
+            for (const q of pas.slice(ip + 1)) {
+              if (q.t === 'e') break
+              if (q.t === 'f' || p.de === 't') {
+                const [e, qx, qy] = lugar(q)
+                cap.push([q.t === 'S' ? Number(q.w) * kTxt / 2.0 : 0.0, qx, qy, e, oxT, ty])
+              }
+            }
+            const fm = dibujar(ops, cap, Number(p.s) * size, Number(p.dx || 0.0) * size, Number(p.dy || 0.0) * size)
+            if (fm) {
+              fm.color = `${vals} ${c[0]}`
+              const nf = nombreForma(fm)
+              base._fms = base._fms || {}
+              base._fms[nf] = fm
+              let gsf = ''
+              if (p.gs) {
+                const ng = nombreGs(p.gs)
+                base._gss = base._gss || {}
+                base._gss[ng] = p.gs
+                gsf = `${ng} gs\n`
+              }
+              bloques.push(`q ${gsf}${nf} Do\nQ\n`)
+            }
+            continue
+          }
           // Cada capa de la apariencia va en SU lugar: el corrimiento viene en fracción del tamaño,
           // así que acompaña al texto cuando cambia de tamaño.
-          const dx = Number(p.dx || 0) * size, dy = Number(p.dy || 0) * size
+          const [esc, dx, dy] = lugar(p)
           let cm = (dx || dy) ? `1 0 0 1 ${pyFixed(dx, 4)} ${pyFixed(dy, 4)} cm\n` : ''
+          if (esc !== 1.0) cm = `${pyFixed(esc, 5)} 0 0 ${pyFixed(esc, 5)} ${pyFixed(oxT * (1.0 - esc) + dx, 4)} ${pyFixed(ty * (1.0 - esc) + dy, 4)} cm\n`
           if (p.gs) {
             // opacidad / modo de fusión del arte (MAPA 829)
             const ng = nombreGs(p.gs)
@@ -613,7 +674,7 @@ export function estamparPieza({ base, ph, persona, talle, pieza, nro, variante =
               try {
                 const av = Number(pl.ancho || 0) / Number(pl.size || size || 1)
                 const anv = size ? (an / size) : 0
-                if (av > 0.01 && anv > 0.01) f = anv / av
+                if (av > 0.01 && anv > 0.01 && p.grad.estira !== false) f = anv / av   // el patrón no se estira
               } catch { f = 1.0 }
               const mf = mMul(mMul(p.grad.m.map(Number), [f, 0, 0, 1, 0, 0]),
                               [size, 0, 0, size, cxFinal - an / 2, ty]).map((v) => pyRound(v, 6))
@@ -628,10 +689,10 @@ export function estamparPieza({ base, ph, persona, talle, pieza, nro, variante =
             }
           }
           else {
-            const w = Number(p.w) * (separado ? sp : 1.0) * kLim   // a la escala del texto
+            const w = Number(p.w) * kTxt / esc   // a la escala del texto
             let dsh = ''
             if (p.d) {
-              const ke = (separado ? sp : 1.0) * kLim
+              const ke = kTxt / esc
               dsh = `[${p.d[0].map((x) => pyG(Number(x) * ke)).join(' ')}] ${pyG(Number(p.d[1]) * ke)} d `
             }
             bloques.push(`q ${cm}${vals} ${String(c[0]).toUpperCase()}\n${dsh}${pyFixed(w, 3)} w 1 j 1 J\n${ops}\nS\nQ\n`)

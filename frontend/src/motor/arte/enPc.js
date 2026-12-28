@@ -342,7 +342,10 @@ async function autoDe(m, pid, rutaApi) {
     const q = `solo_molde=1&diseno=${encodeURIComponent(m.diseno)}&pid=${encodeURIComponent(pid)}`
     const r = await fetch(rutaApi(`/api/arte/deteccion?${q}`))
     const fijo = r.ok ? ((await r.json()) || {}).mapeo_fijo : null
-    if (fijo && Object.keys(fijo).length) return { ...fijo }
+    // sólo las mesas que ESTE arte tiene: el mapeo fijo se armó con otro, y una mesa que no existe hacía
+    // fallar el visor y la tizada («falla interna»). Las piezas que quedan se piden asignar (MAPA 831)
+    const n = ((d.det || {}).mesas || []).length
+    if (fijo && Object.keys(fijo).length) return Object.fromEntries(Object.entries(fijo).filter(([, x]) => Number(x) >= 1 && Number(x) <= n))
   } catch { /* sin el molde: las sugerencias */ }
   const sug = {}
   for (const me of (d.det || {}).mesas || []) if (me && me.sugerencia) sug[me.sugerencia] = me.mesa

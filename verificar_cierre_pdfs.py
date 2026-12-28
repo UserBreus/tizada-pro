@@ -32,6 +32,8 @@ os.environ["TIZADA_DATOS"] = _TMP
 os.environ["TIZADA_ENTRADA"] = os.path.join(_TMP, "entrada")
 os.environ["TIZADA_TRABAJOS"] = os.path.join(_TMP, "trabajos")
 os.environ["TIZADA_DB_SERVER"] = "localhost\\NO_EXISTE_ES_UNA_PRUEBA"
+# esto prueba el modo en que el SERVIDOR calcula (hoy lo hace el navegador, MAPA 831)
+os.environ["TIZADA_SOLO_NAVEGADOR"] = "0"
 
 _falso = types.ModuleType("db")
 _falso.__getattr__ = lambda n: (lambda *a, **k: None)

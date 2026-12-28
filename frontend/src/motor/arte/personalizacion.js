@@ -10,8 +10,9 @@
 // 🔴 La clave que manda es la CAPA (`CLAVE_CAPA`), no el texto del `Tj`: con una fuente CID el
 // texto son ids de glifo y nunca coincide con «nombre»/«00» (ver MAPA, 2026-09-10). Las claves
 // por texto se mantienen igual que en Python para los desempates.
-import { pyRound, pyStrip } from '../py.js'
-import { instrucciones, contenidoCrudo } from '../pdf/contenido.js'
+import { pyRound, pyFixed, pyG, pyStrip } from '../py.js'
+import { instrucciones, contenidoCrudo, escribir } from '../pdf/contenido.js'
+import { medir } from './sombra.js'
 import { abrir, capasUi, configurarCapa, nombresOc, normNombre, textoDict, alturasDePagina, strOperando, floatOperando } from './texto.js'
 
 import { CAPAS_NO_PERS, CAPAS_GRAFICAS, esCapaEditable } from '../nombres.js'
@@ -55,9 +56,8 @@ function nDeColorSpaces(bolsa) {
             if (base === '/ICCBased' && o.length > 1) {
               const nO = o.get(1).get('N')
               n = (nulo(nO) ? 0 : Math.trunc(nO.asNumber())) || null
-            } else if (base === '/DeviceN' && o.length > 1) {
-              n = o.get(1).length
-            } else n = { '/CalRGB': 3, '/CalGray': 1, '/Separation': 1 }[base] ?? null
+            } else if (tintaDe(o)) n = { tinta: tintaDe(o) }        // por tintas: lo resuelve `tintaCmyk`
+            else n = { '/CalRGB': 3, '/CalGray': 1 }[base] ?? null
           } else {
             n = { '/DeviceCMYK': 4, '/DeviceRGB': 3, '/DeviceGray': 1 }[o.isName() ? '/' + o.asName() : ''] ?? null
           }
@@ -92,6 +92,9 @@ function mRel(mPat, tm) {
   if (!inv) return [...mPat]
   return mMul([...mPat], inv).map((v) => pyRound(v, 6))
 }
+
+/** El número con 6 cifras: mupdf lee en precisión simple (446.64 → 446.640015). Gemelo de `_seis`. */
+const seis = (v) => Number(v.toPrecision(6))
 
 function nums(o) {
   // 6 decimales: mupdf devuelve float32 y pikepdf el decimal exacto (ver `_fn_shading`)
@@ -128,11 +131,46 @@ function nCompCs(o) {
     if (o.isArray()) {
       const base = '/' + o.get(0).asName()
       if (base === '/ICCBased' && o.length > 1) return Math.trunc(o.get(1).get('N').asNumber()) || null
-      if (base === '/DeviceN' && o.length > 1) return o.get(1).length
-      return { '/CalRGB': 3, '/CalGray': 1, '/Separation': 1 }[base] ?? null
+      return { '/CalRGB': 3, '/CalGray': 1 }[base] ?? null     // Separation/DeviceN: ver `tintaCmyk`
     }
     return { '/DeviceCMYK': 4, '/DeviceRGB': 3, '/DeviceGray': 1 }[o.isName() ? '/' + o.asName() : ''] ?? null
   } catch { return null }
+}
+
+const PROCESO = { Cyan: 0, Magenta: 1, Yellow: 2, Black: 3 }
+
+/** Un color por TINTAS (`/Separation`, `/DeviceN`) como datos sueltos {noms, fn}; null si no es de esos.
+ *  `fn` = la receta CMYK que trae el archivo para una tinta plana. Va suelto para poder cruzar de hilo. */
+export function tintaDe(o) {
+  try {
+    if (!o.isArray()) return null
+    const base = o.get(0).asName()
+    if (base !== 'Separation' && base !== 'DeviceN') return null
+    const noms = []
+    if (base === 'Separation') noms.push(o.get(1).asName())
+    else for (let i = 0; i < o.get(1).length; i++) noms.push(o.get(1).get(i).asName())
+    let fn = null
+    if (noms.length === 1 && nCompCs(o.get(2)) === 4) {
+      const d = fnShading(o.get(3))
+      if (d && d.t === 2 && d.c0.length === 4 && d.c1.length === 4) fn = d
+    }
+    return { noms, fn }
+  } catch { return null }
+}
+
+/** Esa tinta llevada a CMYK, `['k', [c, m, y, k]]`; null si no se puede (gemelo de `_tinta_cmyk`).
+ *  🔴 Antes una tinta plana (Pantone) se leía como gris y el nombre salía BLANCO. */
+export function tintaCmyk(tinta, vals) {
+  const { noms, fn } = tinta
+  if (noms.length !== vals.length) return null
+  if (noms.every((n) => PROCESO[n] !== undefined || n === 'None')) {
+    const r = [0, 0, 0, 0]
+    noms.forEach((n, i) => { if (PROCESO[n] !== undefined) r[PROCESO[n]] = pyRound(vals[i], 4) })
+    return ['k', r]
+  }
+  if (!fn) return null
+  const t = Math.max(0, Math.min(1, vals[0])) ** fn.n
+  return ['k', fn.c0.map((a, i) => pyRound(a + (fn.c1[i] - a) * t, 4))]
 }
 
 /** Opacidad y modo de fusión de un `/ExtGState` (gemelo de `_gs_de`). */
@@ -172,12 +210,113 @@ function degradadoDe(pat) {
     const ext = sh.get('Extend')
     return { tipo, coords: nums(sh.get('Coords')), ncomp, fn: d,
              ext: (_nulo(ext) || ext.length !== 2) ? [true, true] : [!!ext.get(0).asBoolean(), !!ext.get(1).asBoolean()],
-             m: (_nulo(m) || m.length !== 6) ? [1, 0, 0, 1, 0, 0] : nums(m) }
+             m: (_nulo(m) || m.length !== 6) ? [1, 0, 0, 1, 0, 0] : [0, 1, 2, 3, 4, 5].map((i) => seis(m.get(i).asNumber())) }
   } catch { return null }
 }
 
+const ARBOL_NO = new Set(['Length', 'Filter', 'DecodeParms', 'DL', 'Metadata', 'PieceInfo', 'Properties', 'ProcSet',
+  'StructParent', 'StructParents', 'LastModified'])
+const ARBOL_TOPE = 800000        // bytes: un patrón más pesado que esto no viaja con cada nombre
+const SIN_PERDIDA = new Set(['FlateDecode', 'LZWDecode', 'ASCII85Decode', 'ASCIIHexDecode', 'RunLengthDecode'])
+
+const latin1 = (b) => {
+  let s = ''
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192))
+  return s
+}
+
+/** Un objeto del PDF con todo lo que cuelga de él, como datos sueltos (gemelo de `_arbol`; lo vuelve a
+ *  escribir `deArbol` en pieza/base.js). Tira error si no se puede copiar entero. */
+function arbol(o, queda, hondo = 0) {
+  if (hondo > 20) throw new Error('demasiado hondo')
+  if (_nulo(o)) return null
+  if (o.isBoolean()) return o.asBoolean()
+  if (o.isNumber()) return seis(o.asNumber())
+  if (o.isName()) return { N: o.asName() }
+  if (o.isString()) return { S: latin1(o.asByteString()) }
+  if (o.isArray()) {
+    if (o.length > 1 && o.get(0).isName() && o.get(0).asName() === 'ICCBased') {
+      const n = { 4: 'DeviceCMYK', 3: 'DeviceRGB', 1: 'DeviceGray' }[Math.trunc(o.get(1).get('N').asNumber())]
+      if (!n) throw new Error('perfil')
+      return { N: n }
+    }
+    const r = []
+    for (let i = 0; i < o.length; i++) r.push(arbol(o.get(i), queda, hondo + 1))
+    return r
+  }
+  if (!o.isDictionary() && !o.isStream()) throw new Error('objeto desconocido')
+  const claves = []
+  o.forEach((v, k) => { if (!ARBOL_NO.has(String(k)) && !_nulo(v)) claves.push(String(k)) })
+  const D = {}
+  for (const k of claves.sort()) D[k] = arbol(o.get(k), queda, hondo + 1)
+  const r = { D }
+  if (o.isStream()) {
+    const fl = o.get('Filter')
+    const fs = []
+    if (!_nulo(fl)) { if (fl.isArray()) for (let i = 0; i < fl.length; i++) fs.push(fl.get(i).asName()); else fs.push(fl.asName()) }
+    if (fs.some((f) => !SIN_PERDIDA.has(f))) throw new Error('comprimido con pérdida')
+    r.B = latin1(o.readStream().asUint8Array())
+    queda[0] -= r.B.length
+    if (queda[0] < 0) throw new Error('demasiado grande')
+  }
+  return r
+}
+
+function canonArbol(t) {
+  if (t === true) return 't'
+  if (t === false) return 'f'
+  if (t === null) return '?'
+  if (Array.isArray(t)) return '[' + t.map(canonArbol).join(',') + ']'
+  if (typeof t === 'number') return pyG(t)
+  if (t.N !== undefined) return '/' + t.N
+  if (t.S !== undefined) return '(' + t.S + ')'
+  return '<' + Object.keys(t.D).sort().map((k) => k + ':' + canonArbol(t.D[k])).join(',') + '>' + (t.B ?? '')
+}
+
+/** FNV-1a de 32 bits (gemelo de `_fnv1a`): el nombre de los recursos del estampado. */
+export function fnv1a(txt) {
+  const bytes = new TextEncoder().encode(txt)
+  let h = 0x811C9DC5
+  for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0
+  return h.toString(16).padStart(8, '0')
+}
+
+/** Un PATRÓN (dibujito que se repite), o un degradado que no es de los simples, copiado ENTERO
+ *  (gemelo de `_patron_de`, MAPA 830). null si no se puede: eso queda con aviso. */
+function patronDe(pat) {
+  try {
+    const tipo = Math.trunc(pat.get('PatternType').asNumber())
+    const pt = pat.get('PaintType')
+    if ((tipo !== 1 && tipo !== 2) || (tipo === 1 && !_nulo(pt) && Math.trunc(pt.asNumber()) !== 1)) return null
+    const mo = pat.get('Matrix')
+    const mat = !_nulo(mo) && mo.length === 6 ? [0, 1, 2, 3, 4, 5].map((i) => seis(mo.get(i).asNumber())) : [1, 0, 0, 1, 0, 0]
+    if (Math.abs(mat[0] * mat[3] - mat[1] * mat[2]) < 1e-9) return null
+    let plano = null                    // un color liso del patrón, para donde sólo entra uno
+    if (tipo === 2) {
+      const sh = pat.get('Shading')
+      const fn = sh.get('Function')
+      let d = _nulo(fn) ? null : fnShading(fn.isArray() && fn.length === 1 ? fn.get(0) : fn)
+      while (d && d.t === 3) d = d.fns[0]
+      const cs = sh.get('ColorSpace')
+      if (d && tintaDe(cs)) plano = tintaCmyk(tintaDe(cs), d.c0)
+      else if (d && nCompCs(cs) === d.c0.length) plano = [OP_N[d.c0.length], d.c0.map((v) => pyRound(v, 4))]
+    } else {
+      const { insts } = aplanar(pat.readStream().asUint8Array().slice(), pat.get('Resources'))
+      const c = insts.find((i) => i.op === 'k' || i.op === 'rg' || i.op === 'g')
+      if (c) plano = [c.op, c.args.map((x) => pyRound(floatOperando(x), 4))]
+    }
+    const arb = arbol(pat, [ARBOL_TOPE])
+    delete arb.D.Matrix
+    return { pat: arb, h: fnv1a(canonArbol(arb)), estira: tipo === 2, plano: plano || ['k', [0, 0, 0, 1]], m: mat }
+  } catch { return null }
+}
+
+/** El relleno que NO es un color liso: degradado simple, o cualquier otro copiado entero. */
+const rellenoDe = (pat) => degradadoDe(pat) || patronDe(pat)
+
 function colorPrimerParo(deg) {
   try {
+    if (deg.pat !== undefined) return [deg.plano[0], [...deg.plano[1]]]
     let fn = deg.fn
     while (fn.t === 3 && fn.fns && fn.fns.length) fn = fn.fns[0]
     const vals = (fn.c0 || []).map((v) => pyRound(Number(v), 4))
@@ -198,6 +337,7 @@ function colorNombrado(nCs, args) {
   // `scn`/`sc` (o SCN/SC): sólo si son números y la cantidad coincide con k/rg/g
   let vals
   try { vals = args.map(floatOperando) } catch { return undefined }
+  if (nCs && nCs.tinta) return tintaCmyk(nCs.tinta, vals)
   const o2 = OP_N[nCs || vals.length]
   if (o2 && vals.length === N_OP[o2]) return [o2, vals.map((v) => pyRound(v, 4))]
   return undefined
@@ -295,9 +435,8 @@ function instsPlanas(bytes, res, prefijo, prof, vistos, bolsa) {
   return salida
 }
 
-function recorrerMesa(page) {
-  let res
-  try { res = page.getObject().get('Resources') } catch { res = null }
+/** Las instrucciones de un contenido con sus forms adentro, y los recursos de todos juntos. */
+function aplanar(bytes, res) {
   const bolsa = {}
   for (const c of RES_CATS) bolsa[c] = new Map()
   for (const c of RES_CATS) {
@@ -307,7 +446,13 @@ function recorrerMesa(page) {
       d.forEach((v, k) => bolsa[c].set(String(k), v))
     } catch { /* sin esa categoría */ }
   }
-  const insts = instsPlanas(contenidoCrudo(page), res, '', 0, new Set(), bolsa)
+  return { insts: instsPlanas(bytes, res, '', 0, new Set(), bolsa), bolsa }
+}
+
+function recorrerMesa(page) {
+  let res
+  try { res = page.getObject().get('Resources') } catch { res = null }
+  const { insts, bolsa } = aplanar(contenidoCrudo(page), res)
   const nCs = nDeColorSpaces(bolsa)
   const nombresDe = (ins) => (ins.args.length === 2 && ins.args[0].n === 'OC')
     ? nombresOcDe(page, bolsa, ins.args[1]).map(normNombre) : null
@@ -369,7 +514,7 @@ export function coloresPersonalizable(doc) {
           if (ult && ult.n !== undefined) {              // 🎨 DEGRADADO: el color del primer paro
             let pat = null
             try { pat = recursos.Pattern.get(ult.n) } catch { pat = null }
-            const dg = _nulo(pat) ? null : degradadoDe(pat)
+            const dg = _nulo(pat) ? null : rellenoDe(pat)
             const c1 = dg ? colorPrimerParo(dg) : null
             if (c1) cur = c1
           } else {
@@ -450,8 +595,7 @@ export function trazoPersonalizable(doc) {
   return res
 }
 
-const mismaPasada = (a, b) => a.t === b.t && a.w === b.w && a.color[0] === b.color[0] &&
-  a.color[1].length === b.color[1].length && a.color[1].every((v, i) => v === b.color[1][i])
+const mismaPasada = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
 /** `_pasadas_personalizable`: la pila de apariencias {mesa: {clave: [{t, color, w}, …]}}. */
 /** Una pasada de TRAZO; con `sd` (el `d` del PDF) sale punteada igual que en el arte. */
@@ -466,46 +610,215 @@ function pasadaTrazo(scol, sw, sd, fgs = null) {
   return p
 }
 
+// ─── SOMBRA DIFUMINADA Y RESPLANDOR (MAPA 830, gemelo de `_sombras_de_mesa`) ─────────────────
+const OPS_COLOR = new Set(['k', 'K', 'rg', 'RG', 'g', 'G', 'cs', 'CS', 'scn', 'SCN', 'sc', 'SC', 'gs', 'sh', 'Do', 'ri',
+  'BDC', 'BMC', 'EMC', 'MP', 'DP', 'TZgrupo', 'INLINE IMAGE'])
+const OPS_PINTA = new Set(['f', 'F', 'f*', 'S', 's', 'B', 'B*', 'b', 'b*'])
+const OPS_TEXTO = new Set(['Tj', 'TJ', "'", '"'])
+const esImagen = (xo) => { try { const st = xo.get('Subtype'); return !_nulo(st) && st.isName() && st.asName() === 'Image' } catch { return false } }
+
+/** El color de una imagen de UN SOLO color, mirando sólo donde se ve (`_color_de_imagen`). */
+function colorDeImagen(xo, opaco) {
+  const bpc = xo.get('BitsPerComponent')
+  if (!_nulo(bpc) && bpc.asNumber() !== 8) return null
+  const datos = xo.readStream().asUint8Array()
+  const cs = xo.get('ColorSpace')
+  const indexado = cs.isArray() && cs.get(0).asName() === 'Indexed'
+  const base = indexado ? cs.get(1) : cs
+  const tinta = tintaDe(base)
+  const n = tinta ? tinta.noms.length : nCompCs(base)
+  const op = tinta ? 'k' : OP_N[n], por = indexado ? 1 : n
+  if (!op || datos.length < opaco.length * por) return null
+  let v = null
+  for (let i = 0; i < opaco.length; i++) {
+    if (!opaco[i]) continue
+    if (v === null) v = [...datos.subarray(i * por, i * por + por)]
+    else for (let k = 0; k < por; k++) if (datos[i * por + k] !== v[k]) return null
+  }
+  if (v === null) return null
+  if (indexado) {
+    const t = cs.get(3)
+    const tabla = t.isStream() ? t.readStream().asUint8Array() : t.asByteString()
+    v = [...tabla.slice(v[0] * n, v[0] * n + n)]
+    if (v.length !== n) return null
+  }
+  if (tinta) return tintaCmyk(tinta, v.map((x) => x / 255.0))
+  return [op, v.map((x) => pyRound(x / 255.0, 4))]
+}
+
+/** La tinta (0..255) de lo que se pinta entre `desde` y `hasta`, en negro liso: sólo para MEDIR. */
+function formaDeTexto(mupdf, insts, desde, hasta, bolsa, caja, ancho, alto, soloRelleno) {
+  const ops = [], pila = []
+  let tr = 0, abre = 0
+  insts.forEach((ins, i) => {
+    const op = ins.op
+    if (OPS_COLOR.has(op)) return
+    const en = desde <= i && i < hasta
+    if (op === 'q') { pila.push(tr); abre++ }
+    else if (op === 'Q') { if (pila.length) tr = pila.pop(); abre-- }
+    else if (op === 'Tr') { tr = trDe(ins, tr); return }
+    if (OPS_PINTA.has(op)) {
+      if (!en || (soloRelleno && (op === 'S' || op === 's'))) ops.push({ op: 'n', args: [] })
+      else if (soloRelleno && /^[Bb]/.test(op)) ops.push({ op: 'f', args: [] })
+      else ops.push(ins)
+      return
+    }
+    if (OPS_TEXTO.has(op)) {
+      let m = en ? tr : 3
+      if (en && soloRelleno) m = { 1: 3, 2: 0, 5: 7, 6: 4 }[tr] ?? tr
+      ops.push({ op: 'Tr', args: [{ i: String(m) }] })
+    }
+    ops.push(ins)
+  })
+  for (; abre > 0; abre--) ops.push({ op: 'Q', args: [] })
+  const [x0, y0, x1, y1] = caja
+  // dibujada `ss` veces más grande y promediada: MuPDF apoya cada letra en un píxel entero
+  const ss = Math.max(1, Math.min(6, Math.floor(1800 / Math.max(ancho, alto))))
+  const kx = ancho * ss / (x1 - x0), ky = alto * ss / (y1 - y0)
+  const cab = `q ${pyFixed(kx, 8)} 0 0 ${pyFixed(ky, 8)} ${pyFixed(-x0 * kx, 6)} ${pyFixed(-y0 * ky, 6)} cm\n`
+  const cuerpo = escribir(ops)
+  const enc = new TextEncoder()
+  const a = enc.encode(cab), z = enc.encode('\nQ\n')
+  const cont = new Uint8Array(a.length + cuerpo.length + z.length)
+  cont.set(a, 0); cont.set(cuerpo, a.length); cont.set(z, a.length + cuerpo.length)
+  const doc = new mupdf.PDFDocument()
+  let mapa = null, pg = null, px = null
+  try {
+    mapa = doc.newGraftMap()
+    const fts = doc.newDictionary()
+    for (const [k, v] of bolsa.Font) if (v.isIndirect()) fts.put(k, mapa.graftObject(v))
+    const res = doc.newDictionary()
+    res.put('Font', fts)
+    doc.insertPage(-1, doc.addPage([0, 0, ancho * ss, alto * ss], 0, res, cont))
+    pg = doc.loadPage(0)
+    px = pg.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray, false, false)
+    const pix = px.getPixels(), paso = px.getStride()
+    const sal = new Float64Array(ancho * alto)
+    for (let j = 0; j < alto * ss; j++) for (let i = 0, o = Math.floor(j / ss) * ancho; i < ancho * ss; i++) sal[o + Math.floor(i / ss)] += 255 - pix[j * paso + i]
+    if (ss > 1) for (let i = 0; i < sal.length; i++) sal[i] /= ss * ss
+    return sal
+  } finally {
+    for (const o of [px, pg, mapa, doc]) { try { if (o) o.destroy() } catch { /* nada */ } }
+  }
+}
+
+/** Las imágenes de las capas de personalización que son la SOMBRA (o el resplandor) de su texto:
+ *  Map(índice del Do → {color, de, s, dx, dy, esc} | null). null = no se pudo reconocer. */
+function sombrasDeMesa(mupdf, insts, bolsa, nombresDe) {
+  const ims = []
+  let dentro = 0, ctm = [1, 0, 0, 1, 0, 0], tam = 1.0, tm = 1.0, abierta = null
+  const pila = []
+  insts.forEach((ins, i) => {
+    const op = ins.op
+    try {
+      if (op === 'q') pila.push([ctm, tam])
+      else if (op === 'Q') { if (pila.length) [ctm, tam] = pila.pop() }
+      else if (op === 'cm') ctm = mMul(ins.args.map(floatOperando), ctm)
+      else if (op === 'BT') tm = 1.0
+      else if (op === 'Tf') tam = floatOperando(ins.args[1])
+      else if (op === 'Tm') tm = Math.hypot(floatOperando(ins.args[0]), floatOperando(ins.args[1]))
+      else if (op === 'BDC' && ins.args.length === 2 && ins.args[0].n === 'OC') {
+        if (dentro || (nombresDe(ins) || []).some((n) => !CAPAS_GRAFICAS.has(n))) dentro += 1
+      } else if ((op === 'BDC' || op === 'BMC') && dentro) dentro += 1
+      else if (op === 'EMC' && dentro) {
+        dentro -= 1
+        if (!dentro && abierta) { abierta.hasta = i; abierta = null }
+      } else if (dentro && OPS_TEXTO.has(op)) {
+        if (abierta && abierta.esc === null) abierta.esc = Math.abs(tam) * tm * Math.hypot(ctm[0], ctm[1])
+      } else if (dentro && op === 'Do' && ins.args.length) {
+        const xo = bolsa.XObject.get(ins.args[0].n)
+        if (_nulo(xo) || !esImagen(xo)) return
+        if (abierta) abierta.hasta = i          // la sombra anterior llega hasta donde empieza ésta
+        abierta = { i, xo, m: [...ctm], hasta: insts.length, esc: null }
+        ims.push(abierta)
+      }
+    } catch { /* un operando raro no corta el recorrido */ }
+  })
+  const res = new Map()
+  for (const im of ims) {
+    res.set(im.i, null)
+    try {
+      const [a, b, c, d, e, f] = im.m
+      const sm = im.xo.get('SMask')
+      if (_nulo(sm) || !im.esc || a <= 0 || d <= 0 || Math.abs(b) > 1e-6 * a || Math.abs(c) > 1e-6 * d) continue
+      const w = sm.get('Width').asNumber(), h = sm.get('Height').asNumber()
+      const bpc = sm.get('BitsPerComponent')
+      if ((!_nulo(bpc) && bpc.asNumber() !== 8) || w * h > 60000000) continue
+      if (im.xo.get('Width').asNumber() !== w || im.xo.get('Height').asNumber() !== h) continue
+      const cruda = sm.readStream().asUint8Array().slice(0, w * h)
+      const color = colorDeImagen(im.xo, cruda)
+      if (!color) continue
+      // con más de 1200 celdas por lado no se mide mejor, sólo se tarda más
+      const k = Math.max(1, Math.ceil(Math.max(w, h) / 1200.0))
+      const w2 = Math.floor(w / k), h2 = Math.floor(h / k)
+      const foto = new Float64Array(w2 * h2)
+      for (let j = 0; j < h2 * k; j++) for (let i = 0, o = Math.floor(j / k) * w2; i < w2 * k; i++) foto[o + Math.floor(i / k)] += cruda[j * w + i]
+      if (k > 1) for (let i = 0; i < foto.length; i++) foto[i] /= k * k
+      const caja = [e, f + d * (h - h2 * k) / h, e + a * (w2 * k) / w, f + d]
+      const formas = {}
+      for (const q of ['f', 't']) formas[q] = formaDeTexto(mupdf, insts, im.i + 1, im.hasta, bolsa, caja, w2, h2, q === 'f')
+      const r = medir(foto, formas, w2, h2, (caja[2] - caja[0]) / w2, (caja[3] - caja[1]) / h2)
+      if (r) res.set(im.i, { ...r, color, esc: im.esc })
+    } catch (ex) { console.warn('[apariencia] no se pudo medir un efecto del nombre/número:', ex) }
+  }
+  return res
+}
+
 /**
  * Lo que el arte le pide al nombre/número y el sistema NO puede repetir en otro texto
- * (gemelo de `apariencias_no_reproducibles`, MAPA 829).
+ * (gemelo de `apariencias_no_reproducibles`; desde la 830 la sombra, el resplandor y los patrones
+ * se copian solos: acá queda sólo lo que de verdad no se pudo).
  */
-export function aparienciasNoReproducibles(doc) {
+export function aparienciasNoReproducibles(mupdf, doc) {
   const halla = new Map()
+  const anota = (k, i) => { if (!halla.has(k)) halla.set(k, new Set()); halla.get(k).add(i) }
   try {
     for (let i = 1; i <= doc.countPages(); i++) {
       const page = doc.loadPage(i - 1)
       try {
         const { insts, nombresDe, res: recursos } = recorrerMesa(page)
-        let dentro = 0
-        for (const ins of insts) {
+        let dentro = 0, fotos = 0, textos = 0, sombras = null
+        // MÁSCARA de opacidad vigente (brillo interior, desvanecido): la de este nivel y la del grupo
+        let mask = false, maskG = false
+        const pila = []
+        insts.forEach((ins, k) => {
           const op = ins.op
+          if (op === 'q') pila.push([mask, maskG])
+          else if (op === 'Q') { if (pila.length) [mask, maskG] = pila.pop() }
+          else if (op === 'TZgrupo') { maskG = mask || maskG; mask = false }
+          else if (op === 'gs' && ins.args.length) {
+            const g = recursos.ExtGState.get(ins.args[0].n)
+            const sm = _nulo(g) ? null : g.get('SMask')
+            if (!_nulo(sm)) mask = sm.isDictionary()
+          } else if (dentro && (mask || maskG) && (OPS_PINTA.has(op) || OPS_TEXTO.has(op) || op === 'sh')) {
+            anota('brillo interior o borde desvanecido que no se pudo copiar: el texto sale sin él', i)
+          }
           if (op === 'BDC' && ins.args.length === 2 && ins.args[0].n === 'OC') {
             const nn = nombresDe(ins) || []
-            if (nn.some((n) => !CAPAS_GRAFICAS.has(n)) || dentro) dentro += 1
+            if (nn.some((n) => !CAPAS_GRAFICAS.has(n)) || dentro) {
+              if (!dentro) { fotos = 0; textos = 0 }
+              dentro += 1
+            }
           } else if ((op === 'BDC' || op === 'BMC') && dentro) dentro += 1
-          else if (op === 'EMC' && dentro) dentro -= 1
-          else if (dentro && (op === 'scn' || op === 'sc') && ins.args.length && ins.args[ins.args.length - 1].n !== undefined) {
-            try {
-              const pat = recursos.Pattern.get(ins.args[ins.args.length - 1].n)
-              const pt = _nulo(pat) ? null : pat.get('PatternType')
-              if (!_nulo(pt) && Math.trunc(pt.asNumber()) === 1) {
-                if (!halla.has('patrón de mosaico')) halla.set('patrón de mosaico', new Set())
-                halla.get('patrón de mosaico').add(i)
-              }
-            } catch { /* sin patrón */ }
+          else if (op === 'EMC' && dentro) {
+            dentro -= 1
+            if (!dentro && fotos) {
+              anota(textos ? 'sombra o brillo que no se pudo copiar: el texto sale sin él'
+                : 'texto con desenfoque: en el archivo quedó como una foto y no se puede cambiar', i)
+            }
+          } else if (dentro && OPS_TEXTO.has(op)) textos += 1
+          else if (dentro && /^scn?$/i.test(op) && ins.args.length && ins.args[ins.args.length - 1].n !== undefined) {
+            const pat = recursos.Pattern.get(ins.args[ins.args.length - 1].n)
+            if (_nulo(pat)) return
+            if (op === 'SCN' || op === 'SC') anota('borde con degradado o patrón: sale de un color liso', i)
+            else if (!rellenoDe(pat)) anota('relleno con un patrón o degradado que no se pudo copiar', i)
           } else if (dentro && op === 'Do' && ins.args.length) {
-            try {
-              const xo = recursos.XObject.get(ins.args[0].n)
-              const st = _nulo(xo) ? null : xo.get('Subtype')
-              if (!_nulo(st) && st.isName() && st.asName() === 'Image') {
-                const k = 'efecto rasterizado (sombra paralela o desenfoque)'
-                if (!halla.has(k)) halla.set(k, new Set())
-                halla.get(k).add(i)
-              }
-            } catch { /* sin imagen */ }
+            const xo = recursos.XObject.get(ins.args[0].n)
+            if (_nulo(xo) || !esImagen(xo)) return
+            if (sombras === null) sombras = sombrasDeMesa(mupdf, insts, recursos, nombresDe)
+            if (!sombras.get(k)) fotos += 1
           }
-        }
+        })
       } finally { try { page.destroy() } catch { /* nada */ } }
     }
   } catch { return [] }
@@ -513,7 +826,7 @@ export function aparienciasNoReproducibles(doc) {
     .map(([k, v]) => `${k} (mesa ${[...v].sort((x, y) => x - y).join(', ')})`)
 }
 
-export function pasadasPersonalizable(doc) {
+export function pasadasPersonalizable(doc, mupdf) {
   const res = {}
   const n = doc.countPages()
   for (let i = 0; i < n; i++) {
@@ -527,6 +840,8 @@ export function pasadasPersonalizable(doc) {
       let grupo = 0            // ¿adentro de un grupo de transparencia? (ver `TZgrupo`)
       let ultTj = null         // dónde arrancó el `Tj` anterior (¿el texto vuelve atrás?)
       let vuelve = false
+      let tfs = 1.0            // tamaño del `Tf` (Illustrator pone 1 y la escala en `Tm`; Corel, no)
+      let sombras = null       // las fotos que son la sombra de su texto (`sombrasDeMesa`)
       let dentro = 0, capa = '', acum = '', pl = []
       // DÓNDE empieza cada pasada: la apariencia «sombra dura / relieve» de Illustrator es el mismo
       // texto dibujado dos veces con un `Td` en el medio. Sin ese corrimiento las dos se pintan en
@@ -539,15 +854,21 @@ export function pasadasPersonalizable(doc) {
       // guarda aparte, en `org`, y sólo para la pasada que entra.
       // `nueva`: el texto volvió al principio del renglón, así que es otra capa de la
       // apariencia aunque tenga el mismo color (la sombra dura del mismo color se perdía).
-      const add = (p, nueva = false) => {
+      const add = (p, nueva = false, contorno = false) => {
         if (pl.length && mismaPasada(pl[pl.length - 1], p) && !nueva) return
         pl.push(p)
-        org.push([tm[4], tm[5], Math.hypot(tm[0], tm[1]) || 1])
+        const previos = org.filter((o) => o)
+        if (p.t === 'e') org.push(null)                 // la sombra va siempre con lo que tiene encima
+        // el borde viene como CONTORNOS, no como texto: es el del texto que tiene debajo
+        else if (contorno && previos.length) org.push(previos[previos.length - 1])
+        else org.push([tm[4], tm[5], Math.hypot(tm[0], tm[1]) * Math.abs(tfs) || 1])
       }
-      for (const ins of insts) {
+      for (let ii = 0; ii < insts.length; ii++) {
+        const ins = insts[ii]
         const op = ins.op
-        if (op === 'q') { gstack.push([fcol, fcsN, scol, scsN, sw, tr, fdeg, sd, fgs, grupo]); continue }
-        if (op === 'Q') { if (gstack.length) [fcol, fcsN, scol, scsN, sw, tr, fdeg, sd, fgs, grupo] = gstack.pop(); continue }
+        if (op === 'q') { gstack.push([fcol, fcsN, scol, scsN, sw, tr, fdeg, sd, fgs, grupo, tfs]); continue }
+        if (op === 'Q') { if (gstack.length) [fcol, fcsN, scol, scsN, sw, tr, fdeg, sd, fgs, grupo, tfs] = gstack.pop(); continue }
+        if (op === 'Tf') { try { tfs = floatOperando(ins.args[1]) || 1.0 } catch { /* queda el anterior */ } continue }
         if (op === 'TZgrupo') { grupo += 1; continue }
         if (op === 'Tr') { tr = trDe(ins, tr); continue }
         if (op === 'BT') { tm = [1, 0, 0, 1, 0, 0]; tlm = [1, 0, 0, 1, 0, 0]; continue }
@@ -577,7 +898,7 @@ export function pasadasPersonalizable(doc) {
             let pat = null
             try { pat = recursos.Pattern.get(ult.n) } catch { pat = null }
             if (!_nulo(pat)) {
-              fdeg = degradadoDe(pat)
+              fdeg = rellenoDe(pat)
               fcol = fdeg ? (colorPrimerParo(fdeg) || ['k', [0, 0, 0, 1]]) : null
             }
           } else {
@@ -625,21 +946,18 @@ export function pasadasPersonalizable(doc) {
             // Corrimiento de cada capa respecto de la primera, en fracción del tamaño (el `Td` de
             // Illustrator ya viene así: su `Tf` es 1 y la escala va en el `Tm`).
             if (pl.length && org.length === pl.length) {
-              const [x0_, y0_, esc] = org[0]
+              const [x0_, y0_, esc] = org.find((o) => o) || [0, 0, 1]
               pl.forEach((pp, k) => {
+                if (!org[k]) return
                 const ddx = (org[k][0] - x0_) / esc
                 const ddy = (org[k][1] - y0_) / esc
                 if (Math.abs(ddx) > 0.002 || Math.abs(ddy) > 0.002) { pp.dx = pyRound(ddx, 5); pp.dy = pyRound(ddy, 5) }
+                // copia AGRANDADA (efecto Transformar con escala): cuánto respecto de la 1ª
+                const sc = org[k][2] / esc
+                if (Math.abs(sc - 1.0) > 0.002) pp.sc = pyRound(sc, 5)
               })
             }
-            const _cp = (p) => {
-              const o = { t: p.t, color: [p.color[0], [...p.color[1]]], w: p.w }
-              if (p.dx !== undefined) { o.dx = p.dx; o.dy = p.dy }
-              if (p.grad !== undefined) o.grad = JSON.parse(JSON.stringify(p.grad))
-              if (p.d !== undefined) o.d = [[...p.d[0]], p.d[1]]
-              if (p.gs !== undefined) o.gs = { ...p.gs }
-              return o
-            }
+            const _cp = (p) => JSON.parse(JSON.stringify(p))
             if (t && pl.length && !per.has(t)) per.set(t, pl.map(_cp))
             if (capa && pl.length && !per.has(CLAVE_CAPA + capa)) per.set(CLAVE_CAPA + capa, pl.map(_cp))
             acum = ''; pl = []; org = []
@@ -647,7 +965,24 @@ export function pasadasPersonalizable(doc) {
           continue
         }
         if (!dentro) continue
-        if (op === 'Tj' || op === 'TJ' || op === "'" || op === '"') {
+        if (op === 'Do' && ins.args.length) {
+          // 🌫️ SOMBRA DIFUMINADA / RESPLANDOR: la foto se mide y se guarda la receta (ver Python)
+          const xo = recursos.XObject.get(ins.args[0].n)
+          if (!_nulo(xo) && esImagen(xo)) {
+            if (sombras === null) sombras = sombrasDeMesa(mupdf, insts, recursos, nombresDe)
+            const so = sombras.get(ii)
+            if (so) {
+              const pp = { t: 'e', color: [so.color[0], [...so.color[1]]], w: 0.0, s: pyRound(so.s / so.esc, 4),
+                           dx: pyRound(so.dx / so.esc, 4), dy: pyRound(so.dy / so.esc, 4), de: so.de }
+              if (fgs && (fgs.ca !== undefined || fgs.bm)) {
+                pp.gs = {}
+                if (fgs.ca !== undefined) pp.gs.ca = fgs.ca
+                if (fgs.bm) pp.gs.bm = fgs.bm
+              }
+              add(pp, true)
+            }
+          }
+        } else if (op === 'Tj' || op === 'TJ' || op === "'" || op === '"') {
           acum += textoDeTj(ins) || ''
           vuelve = false
           if (ultTj) {
@@ -669,10 +1004,10 @@ export function pasadasPersonalizable(doc) {
           }
           if (TR_TRAZA.has(tr) && scol !== null && sw && sw > 0) add(pasadaTrazo(scol, sw, sd, fgs), vuelve)
         } else if ((op === 'S' || op === 's') && scol !== null && sw && sw > 0) {
-          add(pasadaTrazo(scol, sw, sd, fgs))
+          add(pasadaTrazo(scol, sw, sd, fgs), false, true)
         } else if (op === 'B' || op === 'B*' || op === 'b' || op === 'b*') {
-          if (fcol !== null) add({ t: 'f', color: [fcol[0], [...fcol[1]]], w: 0.0 })
-          if (scol !== null && sw && sw > 0) add(pasadaTrazo(scol, sw, sd, fgs))
+          if (fcol !== null) add({ t: 'f', color: [fcol[0], [...fcol[1]]], w: 0.0 }, false, true)
+          if (scol !== null && sw && sw > 0) add(pasadaTrazo(scol, sw, sd, fgs), false, true)
         }
       }
       if (per.size) res[String(i + 1)] = per
@@ -848,5 +1183,5 @@ export function extraerPersonalizacion(mupdf, bytes, campos = null) {
 
 function leerConDoc(mupdf, bytes, fn) {
   const d = abrir(mupdf, bytes)
-  try { return fn(d) } finally { d.destroy() }
+  try { return fn(d, mupdf) } finally { d.destroy() }
 }

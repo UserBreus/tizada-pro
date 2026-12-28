@@ -9,8 +9,11 @@ import * as mupdf from 'mupdf'
 import { contextoCaminoA, documentoPiezaCaminoA } from '../pieza/caminoA.js'
 import { estamparPieza } from '../pieza/estampar.js'
 import { crearAbridor } from '../texto/fuentes.js'
+import { recursosDe } from '../pieza/base.js'
+import { componerHoja } from '../hoja/componer.js'
+import { aplanarParaRip } from '../rip/aplanar.js'
 
-const [, , fixture, salida, carpetaPdfs] = process.argv
+const [, , fixture, salida, carpetaPdfs, conHoja] = process.argv   // conHoja: además, la hoja de cada caso (`caso.hoja`)
 const F = JSON.parse(fs.readFileSync(fixture, 'utf-8'))
 
 let FuenteCurvas = null
@@ -42,7 +45,7 @@ for (const caso of F.casos) {
     referencia: caso.referencia || 'alto', borde: F.borde, objetosAgregados: oa,
     fuente: abridor ? abridor.abrir : null,
   })
-  const out = []
+  const out = [], armadas = []
   for (const p of caso.piezas) {
     const base = ctx.armarBase({ cont: p.cont, pieza: p.pieza, talle: p.talle, variante: p.variante ?? null })
     let estampado = null
@@ -63,6 +66,15 @@ for (const caso of F.casos) {
       fs.writeFileSync(r.pdf, bytes)
     }
     out.push(r)
+    armadas.push({ base, estampado: estampado || '', rec: recursosDe(base, estampado || '') })
+  }
+  if (conHoja) {
+    const origenes = {}
+    for (const { base } of armadas) for (const [, ref] of base.fuentesXo) origenes[ref.origen] = ref.doc
+    const hojas = [caso.hoja.map((c) => ({ ...c, pieza: armadas[c.i] }))]
+    const { pdf } = componerHoja(mupdf, { hojas, cfg: caso.cfg_hoja, origenes })
+    fs.writeFileSync(path.join(carpetaPdfs, `hoja_${caso.nombre}.pdf`), pdf)
+    fs.writeFileSync(path.join(carpetaPdfs, `rip_${caso.nombre}.pdf`), aplanarParaRip(mupdf, pdf))
   }
   casos.push({ nombre: caso.nombre, redibujados: [...ctx.redibujarValidos], piezas: out })
   ctx.cerrar()

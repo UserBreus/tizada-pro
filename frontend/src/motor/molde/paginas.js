@@ -19,6 +19,7 @@ import { instrucciones as parsear, escribir } from '../pdf/contenido.js'
 import { pyRound, compararTuplas } from '../py.js'
 import { sha1Hex } from '../sha1.js'
 import { normCapa, latin1, trabajarTalle, familiaDe, baseFuente } from './talle.js'
+import { tintaDe } from '../arte/personalizacion.js'
 
 export { normCapa, mencionaTalle, familiaDe, piezaDeTexto } from './talle.js'
 
@@ -123,7 +124,8 @@ function nDeColorSpace(o) {
         const nO = r.get(1).get('N')
         return (nulo(nO) ? 0 : Math.trunc(nO.asNumber())) || null
       }
-      return { '/CalRGB': 3, '/CalGray': 1, '/Separation': 1, '/DeviceN': null }[base] ?? null
+      const tinta = tintaDe(r)               // por tintas (Pantone): se lleva a CMYK al leer el color
+      return tinta ? { tinta } : ({ '/CalRGB': 3, '/CalGray': 1 }[base] ?? null)
     }
     return def[r.isName() ? '/' + r.asName() : String(r)] ?? null
   } catch { return null }

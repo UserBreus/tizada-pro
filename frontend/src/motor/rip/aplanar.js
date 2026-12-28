@@ -337,6 +337,9 @@ function aplanarUnNivel(doc, page, hechos, listos = null) {
       if (!esForm(xo)) continue
       const id = idDe(xo) || null
       if (id !== null && (hechos.has(id) || (listos && listos.has(id)))) continue
+      // 🔴 la SOMBRA DIFUMINADA del nombre/número (MAPA 830) conserva su grupo: la opacidad con que
+      // la pinta la página vale para el conjunto; sin grupo sale mucho más oscura (gemelo en Python)
+      if (!nulo(xo.get('TizadaGrupo'))) continue
       const r = xo.get('Resources')
       if (!nulo(xo.get('TizadaBase')) && (nulo(r) || nulo(r.get('XObject')))) {
         // Base de la hoja compartida: nace de una página desplegada, sin marcadores de capa y con

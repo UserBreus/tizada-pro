@@ -163,7 +163,9 @@ def comparar(arte_orig, plantilla_orig, reg, orden, carpeta):
     py["es_separado"] = MP.arte_es_separado(arte, plantilla)
     py["validar_separado"] = MP.validar_arte_separado(arte, reg, FUENTES, py["mapeo_por_nombre"], orden)
     py["validar_clasico"] = MP.validar_arte(arte, plantilla, FUENTES)
-    # lo que `_subir_arte_analizar` haría con este arte (mapeo fijo vacío, alcance = el molde entero)
+    # lo que `_subir_arte_analizar` haría con este arte (mapeo fijo a mesas que este arte NO tiene, alcance = el molde entero)
+    # 🔴 MAPA 831: el mapeo fijo se armó con otro arte. Una mesa que éste no tiene (999) no se asigna: el
+    # resultado tiene que ser el mismo que sin mapeo fijo (antes el visor daba «cannot find page 8»)
     alcance = set(reg.keys())
     mapeo_final = dict(py["mapeo_por_nombre"])
     if alcance <= set(mapeo_final):
@@ -179,7 +181,7 @@ def comparar(arte_orig, plantilla_orig, reg, orden, carpeta):
 
     # ── navegador ──
     fixture = {"registro": reg, "variantes_orden": orden, "catalogo": cat, "alias": {}, "plantilla": plantilla,
-               "mapeo": py["mapeo_por_nombre"], "fijo": {}, "alcance": sorted(alcance), "variantes": {}}
+               "mapeo": py["mapeo_por_nombre"], "fijo": {p: 999 for p in reg}, "alcance": sorted(alcance), "variantes": {}}
     ruta_fx = os.path.join(carpeta, "fixture.json")
     json.dump(fixture, open(ruta_fx, "w", encoding="utf-8"), ensure_ascii=False)
     salida = os.path.join(carpeta, "nav.json")

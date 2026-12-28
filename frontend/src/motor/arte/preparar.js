@@ -59,9 +59,12 @@ export function prepararArte(mupdf, bytes, contexto) {
     // una mesa ya reclamada (misma regla que `_subir_arte_analizar`)
     mapeo = { ...auto }
     const usadas = new Set(Object.values(mapeo))
+    const nMesas = ((det && det.mesas) || []).length
     for (const [pieza, mesa] of Object.entries(fijo)) {
       const m = Math.trunc(Number(mesa))
-      if (!m || !(pieza in registro)) continue
+      // 🔴 el mapeo fijo se armó con OTRO arte: si éste tiene menos mesas, esa pieza queda sin diseño y se
+      // pide asignarla. Asignada igual, el visor buscaba una mesa que no existe → falla interna (MAPA 831)
+      if (!m || m > nMesas || !(pieza in registro)) continue
       if (!(pieza in mapeo) && !usadas.has(m)) { mapeo[pieza] = m; usadas.add(m) }
     }
     // MAPEO A MANO (MAPA 712, el sistema externo): {pieza exacta: número de mesa | rótulo escrito en la

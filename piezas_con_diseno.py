@@ -1724,6 +1724,8 @@ def quitar_placeholders(salida, page, marco, U, talle=None, contornos=None, ocul
     except Exception:
         pass
 
+    from motor_pedido import _es_tinta, _tinta_cmyk
+
     def _n_de_cs(name):
         o = _cs.get(name)
         try:
@@ -1733,11 +1735,19 @@ def quitar_placeholders(salida, page, marco, U, talle=None, contornos=None, ocul
                 base = str(o[0])
                 if base == "/ICCBased" and len(o) > 1:
                     return int(o[1].get("/N", 0)) or None
-                return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1, "/DeviceN": None}.get(base)
+                return o if _es_tinta(o) else {"/CalRGB": 3, "/CalGray": 1}.get(base)
             return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
         except Exception:
             return None
     _op_n = {4: "k", 3: "rg", 1: "g"}
+
+    def _color_de(n, nums):
+        """El color de un `scn`; por tintas (Pantone) va llevado a CMYK. None = se queda el anterior."""
+        if _es_tinta(n):
+            t = _tinta_cmyk(n, nums)
+            return (t[0], t[1]) if t else None
+        o2 = _op_n.get(n) or _op_n.get(len(nums))
+        return (o2, nums) if o2 else None
 
     x0c, y0c, x1c, y1c = marco
     def _dev(x, y):                       # crudas (y arriba) → dispositivo (y abajo), como `_contorno_de_drawing.pt` al revés
@@ -1779,14 +1789,10 @@ def quitar_placeholders(salida, page, marco, U, talle=None, contornos=None, ocul
                 scol = (op.lower(), [round(float(v), 4) for v in ops])
             elif op in ("sc", "scn"):
                 nums = [round(float(v), 4) for v in ops if not isinstance(v, pikepdf.Name)]
-                o2 = _op_n.get(fcs_n) or _op_n.get(len(nums))
-                if o2:
-                    fcol = (o2, nums)
+                fcol = _color_de(fcs_n, nums) or fcol
             elif op in ("SC", "SCN"):
                 nums = [round(float(v), 4) for v in ops if not isinstance(v, pikepdf.Name)]
-                o2 = _op_n.get(scs_n) or _op_n.get(len(nums))
-                if o2:
-                    scol = (o2, nums)
+                scol = _color_de(scs_n, nums) or scol
             elif op == "w":
                 sw = float(ops[0])
             elif op == "Tr":
@@ -2086,6 +2092,8 @@ def quitar_linea_de_corte(salida, page, contornos, marco, U):
     except Exception:
         pass
 
+    from motor_pedido import _es_tinta, _tinta_cmyk
+
     def _n_de_cs(name):
         o = _cs.get(name)
         try:
@@ -2095,11 +2103,19 @@ def quitar_linea_de_corte(salida, page, contornos, marco, U):
                 base = str(o[0])
                 if base == "/ICCBased" and len(o) > 1:
                     return int(o[1].get("/N", 0)) or None
-                return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1}.get(base)
+                return o if _es_tinta(o) else {"/CalRGB": 3, "/CalGray": 1}.get(base)
             return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
         except Exception:
             return None
     _op_n = {4: "k", 3: "rg", 1: "g"}
+
+    def _color_de(n, nums):
+        """El color de un `scn`; por tintas (Pantone) va llevado a CMYK. None = se queda el anterior."""
+        if _es_tinta(n):
+            t = _tinta_cmyk(n, nums)
+            return (t[0], t[1]) if t else None
+        o2 = _op_n.get(n) or _op_n.get(len(nums))
+        return (o2, nums) if o2 else None
 
     ctm = [1, 0, 0, 1, 0, 0]
     pila = []
@@ -2128,9 +2144,7 @@ def quitar_linea_de_corte(salida, page, contornos, marco, U):
                 scol = (op.lower(), [round(float(v), 4) for v in o])
             elif op in ("SC", "SCN"):
                 nums = [round(float(v), 4) for v in o if not isinstance(v, pikepdf.Name)]
-                o2 = _op_n.get(scs_n) or _op_n.get(len(nums))
-                if o2:
-                    scol = (o2, nums)
+                scol = _color_de(scs_n, nums) or scol
             elif op == "w":
                 sw = float(o[0])
             elif op == "re":

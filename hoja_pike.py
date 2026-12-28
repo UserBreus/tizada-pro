@@ -210,6 +210,7 @@ def componer_hoja_pike(colocaciones, cfg, path_salida, signo_rotacion=1, cortes=
         xobjs = pikepdf.Dictionary()
         pats_pag = pikepdf.Dictionary()      # los degradados del nombre/número (MAPA 829)
         gss_pag = pikepdf.Dictionary()       # y sus opacidades / modos de fusión
+        _ya = {}                             # los recursos del estampado ya puestos en esta página
         nombres = {}
         partes = []
         for c in hoja:
@@ -227,20 +228,14 @@ def componer_hoja_pike(colocaciones, cfg, path_salida, signo_rotacion=1, cortes=
             partes.append(f"q\n{cm}\n{nm} Do\nQ\n".encode("ascii"))
             est = pz.get("estampado") or ""
             if est:
+                # lo que nombra el estampado (degradados, opacidades, sombras) va en ESTA página
+                import motor_pedido as _MP     # local: motor_pedido ya importa este módulo
+                _be, est = _MP.colocar_estampado(b, est, cm)
                 partes.append(f"q\n{cm}\n".encode("ascii") + est.encode("latin-1") + b"Q\n")
-                # el `scn /TZG…` del estampado necesita SU recurso en esta página (MAPA 829)
-                try:
-                    import motor_pedido as _MP     # local: motor_pedido ya importa este módulo
-                    _p2 = _MP.patterns_pdf(pdf, b)
-                    if _p2 is not None:
-                        for _k, _v in _p2.items():
-                            pats_pag[_k] = _v
-                    _g2 = _MP.extgstates_pdf(pdf, b)
-                    if _g2 is not None:
-                        for _k, _v in _g2.items():
-                            gss_pag[_k] = _v
-                except Exception:
-                    pass
+                for _cat, _hh in _MP.recursos_estampado(pdf, _be, est, _ya).items():
+                    _ya.update(_hh)
+                    for _k, _v in _hh.items():
+                        {"/Pattern": pats_pag, "/ExtGState": gss_pag, "/XObject": xobjs}[_cat][_k] = _v
         _cs = (cortes or [])[len(alturas_cm)] if cortes and len(alturas_cm) < len(cortes) else None
         partes.append(ops_cortes(_cs, m, ancho_pag, alto_pag, s, fuente))
         page.obj["/Contents"] = pdf.make_stream(b"".join(partes))
@@ -284,12 +279,17 @@ def _svg_interior(svg, prefijo=""):
     return svg
 
 
-def _svg_de_ops(W, H, ops_bytes, fitz, prefijo=""):
+def _svg_de_ops(W, H, ops_bytes, fitz, prefijo="", estampados=()):
     """Un pedazo de content-stream (los trazos del estampado de una prenda) convertido a SVG por
-    PyMuPDF, en coordenadas de página (pt, y hacia abajo). Sin recursos: son sólo trazados."""
+    PyMuPDF, en coordenadas de página (pt, y hacia abajo). `estampados` = [(base, estampado)]: de ahí
+    salen los recursos que nombran (degradados, opacidades, sombras)."""
     pdf = pikepdf.new()
     pg = pdf.add_blank_page(page_size=(W, H))
     pg.obj["/Contents"] = pdf.make_stream(ops_bytes)
+    if estampados:
+        import motor_pedido as _MP         # local: motor_pedido ya importa este módulo
+        for b, est in estampados:
+            _MP.sumar_patterns(pdf, pg.obj, b, est)
     buf = io.BytesIO()
     pdf.save(buf)
     pdf.close()
@@ -497,7 +497,7 @@ def preview_svg(hoja, cfg, alto_pag, simbolos, docs_base, signo_rotacion=1, crud
     # Los estampados de TODAS las prendas de la hoja se convierten a SVG de UNA vez (un documento
     # con todos, en coordenadas de página): a 100 prendas eran 900 idas y vueltas por PyMuPDF
     # (183 s); ahora es una por hoja.
-    ops_est = []
+    ops_est, estampados = [], []
     for c in hoja:
         pz = c["pieza"]
         b = pz["base"]
@@ -539,6 +539,10 @@ def preview_svg(hoja, cfg, alto_pag, simbolos, docs_base, signo_rotacion=1, crud
         est = pz.get("estampado") or ""
         if est.strip():
             cm_pdf = matriz_colocacion(c, m, 1.0, alto_pag, W, H, signo_rotacion)
+            import motor_pedido as _MP     # local: motor_pedido ya importa este módulo
+            _uu = 1.0 / max(1, ceil(max(ancho_pag, alto_pag) / 14400.0))     # el achique de la página temporal (abajo)
+            _be, est = _MP.colocar_estampado(b, est, [float(x) * _uu for x in cm_pdf.split()[:6]])
+            estampados.append((_be, est))
             ops_est.append(("q\n" + cm_pdf + "\n").encode("ascii") + est.encode("latin-1") + b"Q\n")
     if ops_est:
         # ── MESAS DE MÁS DE 5,08 m EN LA VISTA PREVIA ────────────────────────────────────────
@@ -555,7 +559,7 @@ def preview_svg(hoja, cfg, alto_pag, simbolos, docs_base, signo_rotacion=1, crud
         ops = b"".join(ops_est)
         if uu > 1:
             ops = f"q\n{s_uu:.8f} 0 0 {s_uu:.8f} 0 0 cm\n".encode("ascii") + ops + b"Q\n"
-        _svg_est = _svg_de_ops(ancho_pag * s_uu, alto_pag * s_uu, ops, fitz, "est_")
+        _svg_est = _svg_de_ops(ancho_pag * s_uu, alto_pag * s_uu, ops, fitz, "est_", estampados)
         cuerpo.append(f'<g transform="scale({uu:g})">{_svg_est}</g>' if uu > 1
                       else '<g>' + _svg_est + '</g>')
     return (f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
@@ -683,6 +687,7 @@ def componer_hoja_sello(colocaciones, cfg, path_salida, signo_rotacion=1, progre
             page.obj["/UserUnit"] = int(uu)
         partes = []
         usados = set()
+        _rec, _ya = {}, {}      # lo que nombran los estampados de esta página (sombras, degradados…)
         for c in hoja:
             pz = c["pieza"]
             b = pz["base"]
@@ -701,13 +706,18 @@ def componer_hoja_sello(colocaciones, cfg, path_salida, signo_rotacion=1, progre
             partes.append(_remapear(b["base_stream"], ren).encode("latin-1"))
             est = pz.get("estampado") or ""
             if est:
+                import motor_pedido as _MP     # local: motor_pedido ya importa este módulo
+                _be, est = _MP.colocar_estampado(b, est, mtx)
                 partes.append(est.encode("latin-1"))
+                for _cat, _hh in _MP.recursos_estampado(pdf, _be, est, _ya).items():
+                    _ya.update(_hh)
+                    _rec.setdefault(_cat, {}).update(_hh)
             partes.append(b"Q\n")
         # las líneas punteadas entre talles (MAPA 710): `cortes[i]` es de la i-ésima mesa NO vacía
         _cs = cortes[len(alturas_cm)] if cortes and len(alturas_cm) < len(cortes) else None
         partes.append(ops_cortes(_cs, m, ancho_pag, alto_pag, s, fuente))
         page.obj["/Contents"] = pdf.make_stream(b"".join(partes))
-        por_pagina.append((page, usados))
+        por_pagina.append((page, usados, _rec))
         alturas_cm.append(round(alto_pag / CM, 1))
         consumo_cm += alto_pag / CM
         if progreso:
@@ -720,9 +730,14 @@ def componer_hoja_sello(colocaciones, cfg, path_salida, signo_rotacion=1, progre
     #     página por página, y con una tabla compartida la limpieza de la primera se lleva los
     #     dibujos que usan las otras. Los STREAMS sí se comparten (que es donde está el peso):
     #     lo que se duplica es la lista de nombres, unos bytes.
-    for pg, usados in por_pagina:
-        pg.obj["/Resources"] = pikepdf.Dictionary(
-            {"/XObject": pikepdf.Dictionary({n: xobjs[n] for n in sorted(usados)})})
+    for pg, usados, rec in por_pagina:
+        tabla = {n: xobjs[n] for n in sorted(usados)}
+        tabla.update(rec.get("/XObject") or {})
+        res = {"/XObject": pikepdf.Dictionary(tabla)}
+        for _cat in ("/Pattern", "/ExtGState"):
+            if rec.get(_cat):
+                res[_cat] = pikepdf.Dictionary(rec[_cat])
+        pg.obj["/Resources"] = pikepdf.Dictionary(res)
     # Sin comprimir: el aplanado para el RIP la vuelve a escribir (y ahí sí comprime).
     pdf.save(path_salida, compress_streams=False)
     pdf.close()
