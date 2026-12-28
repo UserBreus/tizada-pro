@@ -208,6 +208,85 @@ export function formDeMesa(mupdf, out, mesaDoc, pagina) {
  * El PDF de una pieza: una página de `(W+2B) × (H+2B)` con el XObject de la mesa como `/A0` y
  * el contenido `baseStream + estampado`. Devuelve los bytes.
  */
+/** La función de color del degradado, como objeto PDF (gemelo de `_fn_pdf`). */
+function fnPdf(doc, d) {
+  const o = doc.newDictionary()
+  const arr = (xs) => { const a = doc.newArray(); for (const x of xs) a.push(Number(x)); return a }
+  if (d.t === 2) {
+    o.put('FunctionType', 2)
+    o.put('Domain', arr(d.dom || [0, 1]))
+    o.put('C0', arr(d.c0))
+    o.put('C1', arr(d.c1))
+    o.put('N', Number(d.n ?? 1))
+    return doc.addObject(o)
+  }
+  const fns = doc.newArray()
+  for (const f of (d.fns || [])) fns.push(fnPdf(doc, f))
+  o.put('FunctionType', 3)
+  o.put('Domain', arr(d.dom || [0, 1]))
+  o.put('Functions', fns)
+  o.put('Bounds', arr(d.bounds || []))
+  o.put('Encode', arr(d.enc || []))
+  return doc.addObject(o)
+}
+
+/**
+ * Los degradados que usa el estampado de esta pieza, como diccionario `/Pattern` del documento
+ * nuevo. Sin esto, el `scn /TZG…` del estampado apunta a un recurso que no existe y el nombre
+ * no se dibuja (MAPA 829). Gemelo de `patterns_pdf` en motor_pedido.py.
+ */
+export function patternsDeBase(doc, base) {
+  const g = (base || {})._grads
+  if (!g || !Object.keys(g).length) return null
+  const d = doc.newDictionary()
+  for (const [nom, deg] of Object.entries(g)) {
+    try {
+      const cs = { 4: 'DeviceCMYK', 3: 'DeviceRGB', 1: 'DeviceGray' }[Number(deg.ncomp)]
+      const sh = doc.newDictionary()
+      sh.put('ShadingType', Math.trunc(deg.tipo))
+      sh.put('ColorSpace', doc.newName(cs))
+      const co = doc.newArray()
+      for (const x of deg.coords) co.push(Number(x))
+      sh.put('Coords', co)
+      sh.put('Function', fnPdf(doc, deg.fn))
+      const ex = doc.newArray()
+      ex.push(doc.newBoolean(!!deg.ext[0]))
+      ex.push(doc.newBoolean(!!deg.ext[1]))
+      sh.put('Extend', ex)
+      const pat = doc.newDictionary()
+      pat.put('Type', doc.newName('Pattern'))
+      pat.put('PatternType', 2)
+      pat.put('Shading', sh)
+      const m = doc.newArray()
+      for (const x of deg.m) m.push(Number(x))
+      pat.put('Matrix', m)
+      d.put(nom.replace(/^\//, ''), doc.addObject(pat))
+    } catch { /* un degradado que no se puede escribir no rompe la pieza */ }
+  }
+  return d
+}
+
+/**
+ * Las opacidades / modos de fusión que usa el estampado, como diccionario `/ExtGState`.
+ * Gemelo de `extgstates_pdf` en motor_pedido.py (MAPA 829).
+ */
+export function extGStatesDeBase(doc, base) {
+  const gg = (base || {})._gss
+  if (!gg || !Object.keys(gg).length) return null
+  const d = doc.newDictionary()
+  for (const [nom, g] of Object.entries(gg)) {
+    try {
+      const o = doc.newDictionary()
+      o.put('Type', doc.newName('ExtGState'))
+      if (g.ca !== undefined) o.put('ca', Number(g.ca))
+      if (g.CA !== undefined) o.put('CA', Number(g.CA))
+      if (g.bm) o.put('BM', doc.newName(String(g.bm)))
+      d.put(nom.replace(/^\//, ''), doc.addObject(o))
+    } catch { /* una opacidad que no se puede escribir no rompe la pieza */ }
+  }
+  return d
+}
+
 export function documentoPieza(mupdf, mesaDoc, pagina, base, estampado = '') {
   const out = new mupdf.PDFDocument()
   const { xo } = formDeMesa(mupdf, out, mesaDoc, pagina)
@@ -215,6 +294,10 @@ export function documentoPieza(mupdf, mesaDoc, pagina, base, estampado = '') {
   const xos = out.newDictionary()
   xos.put(base.nom.slice(1), xo)
   res.put('XObject', xos)
+  const pats = patternsDeBase(out, base)       // los degradados del nombre (MAPA 829)
+  if (pats) res.put('Pattern', pats)
+  const gss = extGStatesDeBase(out, base)      // y sus opacidades / modos de fusión
+  if (gss) res.put('ExtGState', gss)
   const contenido = new TextEncoder().encode(base.baseStream + estampado)
   const page = out.addPage([0, 0, base.W + 2 * base.B, base.H + 2 * base.B], 0, res, contenido)
   out.insertPage(out.countPages(), page)

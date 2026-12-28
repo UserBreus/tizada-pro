@@ -13,7 +13,7 @@ import { dibujosDePagina } from '../pdf/dibujos.js'
 import { resolverFuente } from '../texto/fuentes.js'
 import { abrir, capasUi, configurarCapa, nombresOcgs, normNombre, normGenerico, textoDict, esDigitoPy, esLetraPy,
          ordenarPy, masLargaPy, splitPy, reprPy, textoPikepdf, mesaTieneDiseno, pixmapMesa, desvioMedio, base64De, WS_PY } from './texto.js'
-import { extraerPersonalizacion, esCapaEditable, CAPAS_GRAFICAS } from './personalizacion.js'
+import { extraerPersonalizacion, esCapaEditable, CAPAS_GRAFICAS, aparienciasNoReproducibles } from './personalizacion.js'
 
 export const CM = 28.3465
 import { CAPAS_SISTEMA, esCapaGuia } from '../nombres.js'
@@ -498,6 +498,15 @@ export function validarArteSeparado(mupdf, bytes, registro, fuentes, mapeo, vari
         checks.push({ nombre: 'Todas las variantes tienen diseño', ok: false, aviso: true,
                       detalle: 'esas variantes saldrán sin diseño en esa pieza — ' + sinCubrir.join('; ') })
       }
+    }
+
+    const nr = aparienciasNoReproducibles(doc)
+    if (nr.length) {
+      checks.push({ nombre: 'Apariencias que no se pueden repetir', ok: false, aviso: true,
+                    detalle: 'el nombre/número va a salir sin eso: ' + nr.join('; ')
+                             + ' — para que salga igual, en Illustrator pasá esa apariencia a '
+                             + 'relleno, trazo o degradado (Objeto › Expandir apariencia no sirve: '
+                             + 'deja de ser texto)' })
     }
 
     const fuera = piezas.filter((p) => mapeo[p] && !(1 <= Math.trunc(Number(mapeo[p])) && Math.trunc(Number(mapeo[p])) <= nDoc)).map((p) => `${p}→mesa ${mapeo[p]}`)

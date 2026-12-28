@@ -7940,7 +7940,7 @@ def _piezas_base_clave(pid, sub, prod, mapeo, edit_cfg, edit_tam, variante, tall
     # v18 (2026-09-22): la cruz de proceso lleva halo blanco.
     # v17 (2026-09-22): la personalización hereda el trazo vigente y el camino B anota el borde de
     # glifo del nombre/número → las piezas dibujadas antes salían sin ese borde.
-    return ["v19", _es_camino_b(pid), _vd,
+    return ["v20", _es_camino_b(pid), _vd,
             _mt(_ruta_entrada("plantilla.ai", pid)), _mt(_ruta_entrada("arte.ai", pid, sub=sub)),
             # ⚠️ Los reemplazos son DEL PEDIDO (2026-08-21): si la clave siguiera firmando los del
             # molde, cambiar de fuente en el pedido serviría el render cacheado con la anterior.

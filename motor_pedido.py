@@ -2241,6 +2241,277 @@ PH_NOMBRE = {"NOMBRE", "NOMBRES", "APELLIDO", "NAME"}   # placeholders de nombre
 PH_NUMERO = {"00", "0", "##", "##"}                    # placeholders de número
 
 
+class _Inst:
+    """Una instrucción de content stream (lo mismo que devuelve `parse_content_stream`, pero que
+    también se puede fabricar: hace falta para expandir los Form XObject en línea)."""
+    __slots__ = ("operands", "operator")
+
+    def __init__(self, operands, operator):
+        self.operands = operands
+        self.operator = operator
+
+
+# Qué categoría de recursos nombra cada operador (para renombrar al expandir un form).
+_RES_DE_OP = {
+    "cs": "/ColorSpace", "CS": "/ColorSpace", "gs": "/ExtGState", "Do": "/XObject",
+    "sh": "/Shading", "Tf": "/Font", "scn": "/Pattern", "SCN": "/Pattern", "BDC": "/Properties",
+}
+_RES_CATS = ("/ColorSpace", "/ExtGState", "/XObject", "/Shading", "/Font", "/Pattern", "/Properties")
+
+
+def _insts_planas(cont, recursos, _prefijo="", _prof=0, _vistos=None, _bolsa=None):
+    """Las instrucciones de `cont` con los Form XObject EXPANDIDOS EN LÍNEA, y los recursos de
+    todos ellos unificados — {categoría: {nombre: objeto}}.
+
+    🔴 POR QUÉ (2026-12-28, MAPA 829): Illustrator exporta el texto con opacidad, modo de fusión o
+    un efecto DENTRO de un Form XObject. Sin entrar, ese texto no existe: el nombre salía con un
+    color aproximado y sin su apariencia. Los recursos del form se agregan con un prefijo propio
+    (`/Fm0_CS0`) y los operandos de sus instrucciones se reescriben, así dos forms con el mismo
+    `/CS0` no se pisan.
+    """
+    if _bolsa is None:
+        _bolsa = {c: {} for c in _RES_CATS}
+        try:
+            for c in _RES_CATS:
+                for k, v in (recursos.get(c, {}) or {}).items():
+                    _bolsa[c][str(k)] = v
+        except Exception:
+            pass
+    if _vistos is None:
+        _vistos = set()
+    salida = []
+    try:
+        brutas = list(parse_content_stream(cont))
+    except Exception:
+        return salida, _bolsa
+    xobjs = {}
+    try:
+        xobjs = {str(k): v for k, v in (recursos.get("/XObject", {}) or {}).items()}
+    except Exception:
+        pass
+
+    def _renombrar(inst):
+        """El mismo operador pero con los nombres de recurso de ESTE form (ya prefijados)."""
+        if not _prefijo or not inst.operands:
+            return inst
+        op = str(inst.operator)
+        cat = _RES_DE_OP.get(op)
+        if not cat:
+            return inst
+        ops = list(inst.operands)
+        for i, o in enumerate(ops):
+            n = str(o)
+            if not n.startswith("/"):
+                continue
+            if op == "BDC" and i == 0:          # el /OC es la etiqueta, no el recurso
+                continue
+            nuevo = "/" + _prefijo + n[1:]
+            if nuevo in _bolsa.get(cat, {}):
+                ops[i] = Name(nuevo)
+        return _Inst(ops, inst.operator)
+
+    for inst in brutas:
+        op = str(inst.operator)
+        if op == "Do" and inst.operands and _prof < 6:
+            nom = str(inst.operands[0])
+            xo = xobjs.get(nom)
+            try:
+                es_form = xo is not None and str(xo.get("/Subtype", "")) == "/Form"
+            except Exception:
+                es_form = False
+            if es_form:
+                clave = (xo.objgen if hasattr(xo, "objgen") else id(xo))
+                if clave in _vistos:        # un form que se contiene a sí mismo: no entrar
+                    continue
+                pref2 = f"{_prefijo}{nom[1:]}_{_prof}_"
+                res2 = {}
+                try:
+                    res2 = xo.get("/Resources", None) or {}
+                except Exception:
+                    res2 = {}
+                if res2:
+                    for c in _RES_CATS:
+                        try:
+                            for k, v in (res2.get(c, {}) or {}).items():
+                                _bolsa[c]["/" + pref2 + str(k)[1:]] = v
+                        except Exception:
+                            pass
+                hijas, _ = _insts_planas(xo, (res2 if res2 else recursos),
+                                         (pref2 if res2 else _prefijo), _prof + 1,
+                                         _vistos | {clave}, _bolsa)
+                mat = None
+                try:
+                    m = xo.get("/Matrix", None)
+                    if m is not None and len(m) == 6:
+                        mat = [float(x) for x in m]
+                except Exception:
+                    mat = None
+                salida.append(_Inst([], "q"))
+                try:
+                    _gr = xo.get("/Group", None) is not None
+                except Exception:
+                    _gr = False
+                if _gr:
+                    # marca propia: adentro de un grupo de transparencia la opacidad MULTIPLICA
+                    salida.append(_Inst([], "TZgrupo"))
+                if mat and mat != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]:
+                    salida.append(_Inst(mat, "cm"))
+                salida.extend(hijas)
+                salida.append(_Inst([], "Q"))
+                continue
+        salida.append(_renombrar(inst) if _prefijo else inst)
+    return salida, _bolsa
+
+
+def _insts_y_res(pg):
+    """Las instrucciones de la página con los forms adentro, y sus recursos unificados."""
+    try:
+        res = pg.get("/Resources", {}) or {}
+    except Exception:
+        res = {}
+    return _insts_planas(pg, res)
+
+
+def _m_inv(m):
+    """La inversa de una matriz PDF [a b c d e f]; None si no se puede."""
+    a, b, c, d, e, f = m
+    det = a * d - b * c
+    if abs(det) < 1e-12:
+        return None
+    return [d / det, -b / det, -c / det, a / det,
+            (c * f - d * e) / det, (b * e - a * f) / det]
+
+
+def _m_mul(m1, m2):
+    """m1 × m2 (primero m1, después m2), como las compone el PDF."""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return [a1 * a2 + b1 * c2, a1 * b2 + b1 * d2,
+            c1 * a2 + d1 * c2, c1 * b2 + d1 * d2,
+            e1 * a2 + f1 * c2 + e2, e1 * b2 + f1 * d2 + f2]
+
+
+def _m_rel(m_pat, tm):
+    """La matriz del degradado en el sistema DEL TEXTO (dividida por la matriz de texto): al
+    dibujar se vuelve a multiplicar por la del nombre nuevo y el degradado cae en su lugar."""
+    inv = _m_inv(list(tm))
+    if inv is None:
+        return list(m_pat)
+    return [round(v, 6) for v in _m_mul(list(m_pat), inv)]
+
+
+def _fn_shading(fn):
+    """La función de color de un degradado, serializada (tipo 2 = exponencial, tipo 3 = varias
+    pegadas). Son números: viajan en JSON y se vuelven a escribir igual en la pieza."""
+    try:
+        t = int(fn.get("/FunctionType", -1))
+    except Exception:
+        return None
+    if t == 2:
+        # 6 decimales: mupdf (el motor del navegador) devuelve float32 y pikepdf el decimal
+        # exacto — sin redondear, los gemelos no dan idéntico (0.76 vs 0.7599999904632568).
+        d = {"t": 2, "c0": [round(float(x), 6) for x in (fn.get("/C0") or [0.0])],
+             "c1": [round(float(x), 6) for x in (fn.get("/C1") or [1.0])],
+             "n": round(float(fn.get("/N", 1)), 6),
+             "dom": [round(float(x), 6) for x in (fn.get("/Domain") or [0, 1])]}
+        return d
+    if t == 3:
+        subs = []
+        for f2 in (fn.get("/Functions") or []):
+            d2 = _fn_shading(f2)
+            if d2 is None:
+                return None
+            subs.append(d2)
+        return {"t": 3, "fns": subs,
+                "bounds": [round(float(x), 6) for x in (fn.get("/Bounds") or [])],
+                "enc": [round(float(x), 6) for x in (fn.get("/Encode") or [])],
+                "dom": [round(float(x), 6) for x in (fn.get("/Domain") or [0, 1])]}
+    return None     # tipo 0 (muestreada) y tipo 4 (PostScript): no se reescriben
+
+
+def _n_comp_cs(o):
+    """Cuántos componentes tiene un espacio de color (para saber si el degradado es CMYK/RGB/gris)."""
+    try:
+        if isinstance(o, pikepdf.Array):
+            base = str(o[0])
+            if base == "/ICCBased" and len(o) > 1:
+                return int(o[1].get("/N", 0)) or None
+            if base == "/DeviceN" and len(o) > 1:
+                return len(o[1])
+            return {"/CalRGB": 3, "/CalGray": 1, "/Separation": 1}.get(base)
+        return {"/DeviceCMYK": 4, "/DeviceRGB": 3, "/DeviceGray": 1}.get(str(o))
+    except Exception:
+        return None
+
+
+def _gs_de(gs):
+    """Opacidad y modo de fusión de un `/ExtGState`; None si no cambia nada."""
+    try:
+        d = {}
+        for k, c in (("/ca", "ca"), ("/CA", "CA")):
+            if k in gs:
+                v = round(float(gs[k]), 4)
+                if v < 1.0:
+                    d[c] = v
+        if "/BM" in gs:
+            bm = gs["/BM"]
+            if isinstance(bm, pikepdf.Array) and len(bm):
+                bm = bm[0]
+            bm = str(bm).lstrip("/")
+            if bm not in ("Normal", "Compatible", ""):
+                d["bm"] = bm
+        return d or None
+    except Exception:
+        return None
+
+
+def _degradado_de(pat):
+    """El degradado de un Pattern de tipo 2, listo para volver a dibujarlo; None si no se puede.
+    Devuelve también `plano`: el color del primer paro, por si hay que caer a color liso."""
+    try:
+        if int(pat.get("/PatternType", 0)) != 2:
+            return None
+        sh = pat.get("/Shading")
+        tipo = int(sh.get("/ShadingType", 0))
+        if tipo not in (2, 3):          # axial y radial: los que usa Illustrator
+            return None
+        ncomp = _n_comp_cs(sh.get("/ColorSpace"))
+        if ncomp not in (1, 3, 4):
+            return None
+        fn = sh.get("/Function")
+        if isinstance(fn, pikepdf.Array):
+            fn = fn[0] if len(fn) == 1 else None
+        d = _fn_shading(fn) if fn is not None else None
+        if d is None:
+            return None
+        m = pat.get("/Matrix")
+        mat = [round(float(x), 6) for x in m] if m is not None and len(m) == 6 else [1, 0, 0, 1, 0, 0]
+        ext = sh.get("/Extend")
+        return {
+            "tipo": tipo,
+            "coords": [round(float(x), 6) for x in (sh.get("/Coords") or [])],
+            "ncomp": ncomp,
+            "fn": d,
+            "ext": [bool(ext[0]), bool(ext[1])] if ext is not None and len(ext) == 2 else [True, True],
+            "m": mat,
+        }
+    except Exception:
+        return None
+
+
+def _color_primer_paro(deg):
+    """El color del primer paro del degradado (respaldo: con esto NUNCA sale negro)."""
+    try:
+        fn = deg["fn"]
+        while fn.get("t") == 3 and fn.get("fns"):
+            fn = fn["fns"][0]
+        vals = [round(float(v), 4) for v in fn.get("c0") or []]
+        op = {4: "k", 3: "rg", 1: "g"}.get(len(vals))
+        return (op, vals) if op else None
+    except Exception:
+        return None
+
+
 def _colores_personalizable(path_arte):
     """Color de relleno NATIVO (sin convertir) del TEXTO de personalización, por mesa
     y POR TEXTO: {mesa: {texto_norm: (op, [valores])}} con op ∈ k/rg/g. Lee el color
@@ -2254,12 +2525,12 @@ def _colores_personalizable(path_arte):
     res = {}
     for i, pg in enumerate(pdf.pages):
         try:
-            insts = parse_content_stream(pg)
+            insts, _resu = _insts_y_res(pg)      # con los Form XObject adentro (MAPA 829)
         except Exception:
             continue
         # Colorspaces de la página → nº de componentes, para mapear scn/sc a k/rg/g.
         try:
-            csres = pg.get("/Resources", {}).get("/ColorSpace", {}) or {}
+            csres = _resu.get("/ColorSpace", {}) or {}
         except Exception:
             csres = {}
 
@@ -2307,10 +2578,19 @@ def _colores_personalizable(path_arte):
                     cur = None
             elif op in ("scn", "sc"):
                 try:
-                    vals = [float(x) for x in inst.operands]   # falla si es patrón (/P0) → se ignora
-                    o2 = _op_n.get(cur_cs_n or len(vals))
-                    if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
-                        cur = (o2, tuple(round(v, 4) for v in vals))
+                    if inst.operands and str(inst.operands[-1]).startswith("/"):
+                        # 🎨 DEGRADADO: el relleno es un recurso `/Pattern`, no números. Se toma el
+                        # color del PRIMER PARO, así el camino sin pasadas no saca el nombre NEGRO.
+                        _pat = (_resu.get("/Pattern", {}) or {}).get(str(inst.operands[-1]))
+                        _dg = _degradado_de(_pat) if _pat is not None else None
+                        _c1 = _color_primer_paro(_dg) if _dg else None
+                        if _c1:
+                            cur = (_c1[0], tuple(_c1[1]))
+                    else:
+                        vals = [float(x) for x in inst.operands]
+                        o2 = _op_n.get(cur_cs_n or len(vals))
+                        if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
+                            cur = (o2, tuple(round(v, 4) for v in vals))
                 except Exception:
                     pass
             # Entramos a una capa de PERSONALIZACIÓN (Personalizable o capa de campo:
@@ -2372,11 +2652,11 @@ def _trazo_personalizable(path_arte):
     res = {}
     for i, pg in enumerate(pdf.pages):
         try:
-            insts = parse_content_stream(pg)
+            insts, _resu = _insts_y_res(pg)      # con los Form XObject adentro (MAPA 829)
         except Exception:
             continue
         try:
-            csres = pg.get("/Resources", {}).get("/ColorSpace", {}) or {}
+            csres = _resu.get("/ColorSpace", {}) or {}
         except Exception:
             csres = {}
 
@@ -2465,6 +2745,56 @@ def _trazo_personalizable(path_arte):
     return res
 
 
+def apariencias_no_reproducibles(path_arte):
+    """Lo que el arte le pide al nombre/número y el sistema NO puede repetir en otro texto.
+    Devuelve una lista de frases cortas, ya en castellano, para el aviso del paso Arte."""
+    doc = _abrir_pike(path_arte)
+    halla = {}
+    try:
+        for i, pg in enumerate(doc.pages, 1):
+            insts, resu = _insts_y_res(pg)
+            dentro = 0
+            for inst in insts:
+                op = str(inst.operator)
+                # mismo criterio que `_pasadas_personalizable`: una capa que no es de GRÁFICA
+                if op == "BDC" and len(inst.operands) == 2 and str(inst.operands[0]) == "/OC":
+                    _nn = [_norm_nombre(n) for n in _nombres_oc(inst.operands[1], pg)]
+                    if any(n not in CAPAS_GRAFICAS for n in _nn) or dentro:
+                        dentro += 1
+                elif op in ("BDC", "BMC") and dentro:
+                    dentro += 1
+                elif op == "EMC" and dentro:
+                    dentro -= 1
+                elif dentro and op in ("scn", "sc") and inst.operands and str(inst.operands[-1]).startswith("/"):
+                    pat = (resu.get("/Pattern", {}) or {}).get(str(inst.operands[-1]))
+                    try:
+                        if pat is not None and int(pat.get("/PatternType", 2)) == 1:
+                            halla.setdefault("patrón de mosaico", []).append(i)
+                    except Exception:
+                        pass
+                elif dentro and op == "Do" and inst.operands:
+                    xo = (resu.get("/XObject", {}) or {}).get(str(inst.operands[0]))
+                    try:
+                        if xo is not None and str(xo.get("/Subtype")) == "/Image":
+                            halla.setdefault("efecto rasterizado (sombra paralela o desenfoque)", []).append(i)
+                    except Exception:
+                        pass
+    except Exception:
+        return []
+    return [f"{k} (mesa {', '.join(str(x) for x in sorted(set(v)))})" for k, v in sorted(halla.items())]
+
+
+def _pasada_trazo(scol, sw, sd, fgs=None):
+    """Una pasada de TRAZO; con `sd` (el `d` del PDF) sale punteada igual que en el arte, y con
+    `fgs` se lleva la opacidad del trazo y el modo de fusión."""
+    p = {"t": "S", "color": (scol[0], list(scol[1])), "w": round(sw, 3)}
+    if sd:
+        p["d"] = [list(sd[0]), sd[1]]
+    if fgs and ("CA" in fgs or "bm" in fgs):
+        p["gs"] = {k: v for k, v in fgs.items() if k in ("CA", "bm")}
+    return p
+
+
 def _pasadas_personalizable(path_arte):
     """PILA DE APARIENCIAS: la lista ORDENADA de pasadas de pintado de cada texto de
     personalización — {mesa: {texto_norm: [{"t": "f"|"S", "color": (op, [vals]), "w": float}]}}.
@@ -2483,11 +2813,11 @@ def _pasadas_personalizable(path_arte):
     res = {}
     for i, pg in enumerate(pdf.pages):
         try:
-            insts = parse_content_stream(pg)
+            insts, _resu = _insts_y_res(pg)      # con los Form XObject adentro (MAPA 829)
         except Exception:
             continue
         try:
-            csres = pg.get("/Resources", {}).get("/ColorSpace", {}) or {}
+            csres = _resu.get("/ColorSpace", {}) or {}
         except Exception:
             csres = {}
 
@@ -2513,6 +2843,13 @@ def _pasadas_personalizable(path_arte):
         fcol, fcs_n, scol, scs_n, sw, tr = None, None, None, None, None, 0
         dentro, per, _acum, _capa = 0, {}, "", ""
         _gstack = []
+        fdeg = None            # el degradado del relleno vigente (va con `fcol` en el q/Q)
+        sd = None              # el punteado del trazo vigente (`d`)
+        fgs = None             # opacidad / modo de fusión vigentes (`gs`)
+        _grupo = 0             # ¿estamos adentro de un grupo de transparencia? (ver `TZgrupo`)
+        _ult_tj = None         # dónde arrancó el `Tj` anterior (para ver si el texto vuelve atrás)
+        _vuelve = False
+        _no_repro = set()      # apariencias que NO se pueden reproducir (para avisar)
 
         _acum, _pl = "", []      # texto y pasadas de la capa que se está recorriendo
         # DÓNDE empieza cada pasada. La apariencia «sombra dura / relieve» de Illustrator es el
@@ -2524,12 +2861,14 @@ def _pasadas_personalizable(path_arte):
         tm = tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
         tl = 0.0
 
-        def _add(pasada):
+        def _add(pasada, nueva=False):
             # Un texto se dibuja glifo a glifo (6 `Tj`/`S` seguidos = UNA capa, no seis): las
             # pasadas consecutivas idénticas son la misma capa de la apariencia.
             # OJO: el desplazamiento NO entra en la comparación —dentro de una misma pasada cada
             # glifo avanza— así que se guarda aparte, en `_org`, y sólo para la pasada que entra.
-            if _pl and _pl[-1] == pasada:
+            # 🔴 `nueva`: el texto VOLVIÓ ATRÁS (empieza de nuevo), así que es otra capa de la
+            # apariencia aunque tenga el mismo color — la sombra dura del mismo color se perdía.
+            if _pl and _pl[-1] == pasada and not nueva:
                 return
             _pl.append(pasada)
             _org.append((tm[4], tm[5], (tm[0] ** 2 + tm[1] ** 2) ** 0.5 or 1.0))
@@ -2537,10 +2876,12 @@ def _pasadas_personalizable(path_arte):
         for inst in insts:
             op = str(inst.operator)
             if op == "q":
-                _gstack.append((fcol, fcs_n, scol, scs_n, sw, tr)); continue
+                _gstack.append((fcol, fcs_n, scol, scs_n, sw, tr, fdeg, sd, fgs, _grupo)); continue
             if op == "Q":
-                if _gstack: fcol, fcs_n, scol, scs_n, sw, tr = _gstack.pop()
+                if _gstack: fcol, fcs_n, scol, scs_n, sw, tr, fdeg, sd, fgs, _grupo = _gstack.pop()
                 continue
+            if op == "TZgrupo":
+                _grupo += 1; continue
             if op == "Tr":
                 tr = _tr_de(inst, tr); continue
             if op == "BT":
@@ -2572,15 +2913,30 @@ def _pasadas_personalizable(path_arte):
             elif op in ("k", "rg", "g"):
                 try: fcol = (op, tuple(round(float(x), 4) for x in inst.operands))
                 except Exception: fcol = None
+                fdeg = None
             elif op in ("K", "RG", "G"):
                 try: scol = (op.lower(), tuple(round(float(x), 4) for x in inst.operands))
                 except Exception: scol = None
             elif op in ("scn", "sc"):
                 try:
-                    vals = [float(x) for x in inst.operands]
-                    o2 = _op_n.get(fcs_n or len(vals))
-                    if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
-                        fcol = (o2, tuple(round(v, 4) for v in vals))
+                    if inst.operands and str(inst.operands[-1]).startswith("/"):
+                        # 🎨 DEGRADADO (o patrón): el relleno no es un número, es un recurso
+                        # `/Pattern`. Antes esa pasada no existía y el nombre salía NEGRO.
+                        fdeg = None
+                        _pat = (_resu.get("/Pattern", {}) or {}).get(str(inst.operands[-1]))
+                        if _pat is not None:
+                            fdeg = _degradado_de(_pat)
+                            if fdeg is not None:
+                                fcol = _color_primer_paro(fdeg) or ("k", (0.0, 0.0, 0.0, 1.0))
+                            else:
+                                fcol = None
+                                _no_repro.add("patron")
+                    else:
+                        fdeg = None
+                        vals = [float(x) for x in inst.operands]
+                        o2 = _op_n.get(fcs_n or len(vals))
+                        if o2 and len(vals) == {"k": 4, "rg": 3, "g": 1}[o2]:
+                            fcol = (o2, tuple(round(v, 4) for v in vals))
                 except Exception:
                     pass
             elif op in ("SCN", "SC"):
@@ -2594,6 +2950,31 @@ def _pasadas_personalizable(path_arte):
             elif op == "w":
                 try: sw = float(inst.operands[0])
                 except Exception: pass
+            elif op == "gs":
+                # opacidad y modo de fusión (un nombre al 50 % salía pleno)
+                try:
+                    _g = (_resu.get("/ExtGState", {}) or {}).get(str(inst.operands[0]))
+                    _nv = _gs_de(_g) if _g is not None else None
+                    if _grupo and fgs:
+                        # adentro del grupo: la opacidad de afuera sigue valiendo (se multiplica)
+                        _mez = dict(fgs)
+                        for _k in ("ca", "CA"):
+                            if _nv and _k in _nv:
+                                _mez[_k] = round(float(fgs.get(_k, 1.0)) * float(_nv[_k]), 4)
+                        if _nv and _nv.get("bm"):
+                            _mez["bm"] = _nv["bm"]
+                        fgs = _mez
+                    elif _g is not None:
+                        fgs = _nv
+                except Exception:
+                    pass
+            elif op == "d":
+                # trazo PUNTEADO: sin esto el contorno del arte salía pleno
+                try:
+                    _ar = [round(float(x), 3) for x in inst.operands[0]]
+                    sd = ([_ar, round(float(inst.operands[1]), 3)] if _ar else None)
+                except Exception:
+                    sd = None
 
             if op == "BDC" and len(inst.operands) == 2 and str(inst.operands[0]) == "/OC":
                 _nombres = [_norm_nombre(n) for n in _nombres_oc(inst.operands[1], pg)]
@@ -2642,25 +3023,160 @@ def _pasadas_personalizable(path_arte):
 
             if op in ("Tj", "TJ", "'", '"'):
                 _acum += _texto_de_tj(inst) or ""
+                # ¿este texto arranca ANTES que el anterior? Entonces el arte volvió al principio
+                # del renglón: lo que viene es otra capa de la apariencia (ver `_add`).
+                _vuelve = False
+                if _ult_tj is not None:
+                    _ex, _ey = tm[4] - _ult_tj[0], tm[5] - _ult_tj[1]
+                    _ux, _uy = tm[0], tm[1]
+                    _n = (_ux * _ux + _uy * _uy) ** 0.5
+                    if _n > 1e-9:
+                        _avance = (_ex * _ux + _ey * _uy) / _n      # sobre el eje del renglón
+                        _vuelve = _avance < -0.05 * _n
+                _ult_tj = (tm[4], tm[5])
                 # El relleno vigente en este glifo es una capa de la apariencia. Si cambió respecto
                 # de la pasada anterior, es una capa NUEVA (p.ej. negro original → azul de arriba).
                 # Según el modo `Tr` (ver `_TR_RELLENA`): el borde de CORELDRAW es este mismo texto
                 # en modo trazo → pasada «S»; el modo 2 pinta relleno y después trazo, como el PDF.
                 if fcol is not None and tr in _TR_RELLENA:
-                    _add({"t": "f", "color": (fcol[0], list(fcol[1])), "w": 0.0})
+                    _pp = {"t": "f", "color": (fcol[0], list(fcol[1])), "w": 0.0}
+                    if fdeg is not None:
+                        # la matriz del degradado, RELATIVA al texto: así acompaña al nombre
+                        # aunque sea otro, de otro tamaño y en otra pieza.
+                        _pp["grad"] = dict(fdeg, m=_m_rel(fdeg["m"], tm))
+                    if fgs and ("ca" in fgs or "bm" in fgs):
+                        _pp["gs"] = {k: v for k, v in fgs.items() if k in ("ca", "bm")}
+                    _add(_pp, _vuelve)
                 if tr in _TR_TRAZA and scol is not None and sw and sw > 0:
-                    _add({"t": "S", "color": (scol[0], list(scol[1])), "w": round(sw, 3)})
+                    _add(_pasada_trazo(scol, sw, sd, fgs), _vuelve)
             elif op in ("S", "s") and scol is not None and sw and sw > 0:
-                _add({"t": "S", "color": (scol[0], list(scol[1])), "w": round(sw, 3)})
+                _add(_pasada_trazo(scol, sw, sd, fgs))
             elif op in ("B", "B*", "b", "b*"):
                 # trazado con relleno Y trazo: PDF pinta primero el relleno y encima el trazo
                 if fcol is not None:
                     _add({"t": "f", "color": (fcol[0], list(fcol[1])), "w": 0.0})
                 if scol is not None and sw and sw > 0:
-                    _add({"t": "S", "color": (scol[0], list(scol[1])), "w": round(sw, 3)})
+                    _add(_pasada_trazo(scol, sw, sd, fgs))
         if per:
             res[str(i + 1)] = per
     return res
+
+
+def _canon_grad(deg):
+    """La definición del degradado como texto, siempre igual (para nombrar el recurso)."""
+    def g(v):
+        return f"{float(v):g}"
+
+    def fn(d):
+        if d.get("t") == 2:
+            return "2(" + ",".join(g(x) for x in d["c0"]) + ";" + ",".join(g(x) for x in d["c1"]) + ";" + g(d.get("n", 1)) + ")"
+        return "3(" + "|".join(fn(x) for x in d.get("fns") or []) + ";" + ",".join(g(x) for x in d.get("bounds") or []) + ";" + ",".join(g(x) for x in d.get("enc") or []) + ")"
+    return (f"{int(deg['tipo'])}|" + ",".join(g(x) for x in deg["coords"]) + f"|{int(deg['ncomp'])}|"
+            + ("1" if deg["ext"][0] else "0") + ("1" if deg["ext"][1] else "0") + "|"
+            + ",".join(g(x) for x in deg["m"]) + "|" + fn(deg["fn"]))
+
+
+def _fnv1a(txt):
+    """Hash de 32 bits, igual en Python y en el navegador (sha1 no está en forma síncrona allá)."""
+    h = 0x811C9DC5
+    for ch in txt.encode("utf-8"):
+        h = ((h ^ ch) * 0x01000193) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+def _nombre_grad(deg):
+    """Nombre del recurso, derivado de la definición: dos degradados iguales comparten el objeto
+    y dos distintos nunca chocan (en la hoja compartida conviven piezas de varias prendas)."""
+    return "/TZG" + _fnv1a(_canon_grad(deg))
+
+
+def _fn_pdf(pdf, d):
+    """Vuelve a escribir la función de color del degradado como objeto PDF."""
+    if d["t"] == 2:
+        return pdf.make_indirect(pikepdf.Dictionary(
+            FunctionType=2, Domain=pikepdf.Array(d.get("dom") or [0, 1]),
+            C0=pikepdf.Array(d["c0"]), C1=pikepdf.Array(d["c1"]), N=d.get("n", 1)))
+    subs = pikepdf.Array([_fn_pdf(pdf, f) for f in d["fns"]])
+    return pdf.make_indirect(pikepdf.Dictionary(
+        FunctionType=3, Domain=pikepdf.Array(d.get("dom") or [0, 1]), Functions=subs,
+        Bounds=pikepdf.Array(d.get("bounds") or []), Encode=pikepdf.Array(d.get("enc") or [])))
+
+
+def pattern_pdf(pdf, deg):
+    """El degradado del arte, como recurso `/Pattern` de ESTE documento."""
+    cs = {4: "/DeviceCMYK", 3: "/DeviceRGB", 1: "/DeviceGray"}[int(deg["ncomp"])]
+    sh = pikepdf.Dictionary(ShadingType=int(deg["tipo"]), ColorSpace=pikepdf.Name(cs),
+                            Coords=pikepdf.Array([float(x) for x in deg["coords"]]),
+                            Function=_fn_pdf(pdf, deg["fn"]),
+                            Extend=pikepdf.Array([bool(deg["ext"][0]), bool(deg["ext"][1])]))
+    return pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name("/Pattern"), PatternType=2, Shading=sh,
+        Matrix=pikepdf.Array([float(x) for x in deg["m"]])))
+
+
+def _nombre_gs(g):
+    """Nombre del recurso de opacidad/fusión, derivado de sus valores."""
+    txt = f"{g.get('ca', 1)}|{g.get('CA', 1)}|{g.get('bm', '')}"
+    return "/TZS" + _fnv1a(txt)
+
+
+def extgstates_pdf(pdf, b):
+    """Las opacidades / modos de fusión que usa el estampado, como diccionario `/ExtGState`."""
+    gg = (b or {}).get("_gss") or {}
+    if not gg:
+        return None
+    d = pikepdf.Dictionary()
+    for nom, g in gg.items():
+        try:
+            o = pikepdf.Dictionary(Type=pikepdf.Name("/ExtGState"))
+            if "ca" in g:
+                o["/ca"] = float(g["ca"])
+            if "CA" in g:
+                o["/CA"] = float(g["CA"])
+            if g.get("bm"):
+                o["/BM"] = pikepdf.Name("/" + str(g["bm"]))
+            d[nom] = pdf.make_indirect(o)
+        except Exception:
+            pass
+    return d if len(d) else None
+
+
+def patterns_pdf(pdf, b):
+    """Los degradados que usa el estampado de esta pieza, como diccionario `/Pattern`.
+
+    🔴 El mismo estampado se pega en TRES lados (la pieza suelta, la hoja compartida y la vista
+    previa): si el recurso falta en alguno, ese PDF referencia un nombre que no existe y el
+    degradado no se dibuja. Por eso los sitios que escriben el estampado llaman a esto.
+    """
+    g = (b or {}).get("_grads") or {}
+    if not g:
+        return None
+    d = pikepdf.Dictionary()
+    for nom, deg in g.items():
+        try:
+            d[nom] = pattern_pdf(pdf, deg)
+        except Exception:
+            pass
+    return d if len(d) else None
+
+
+def sumar_patterns(pdf, page_obj, b):
+    """Agrega a los /Resources de una página ya armada los degradados y las opacidades."""
+    for cat, hecho in (("/Pattern", patterns_pdf(pdf, b)), ("/ExtGState", extgstates_pdf(pdf, b))):
+        if hecho is None:
+            continue
+        try:
+            res = page_obj.get("/Resources")
+            if res is None:
+                page_obj["/Resources"] = pikepdf.Dictionary({cat: hecho})
+                continue
+            if cat in res:
+                for k, v in hecho.items():
+                    res[cat][k] = v
+            else:
+                res[cat] = hecho
+        except Exception:
+            pass
 
 
 def _color_op(pl):
@@ -2817,7 +3333,8 @@ def extraer_personalizacion(path_arte, campos=None):
 # El nombre del memo en disco de la personalización: lo usan ESTE módulo y `servidor.py` (`_arte_calc`).
 # Va por archivo, no por versión del código: si cambia lo que devuelve, cambia el nombre. Hasta el
 # 2026-10-06 el servidor leía «personalizacion_v2» mientras el motor escribía «_v3» (dos memos).
-MEMO_PERSONALIZACION = "personalizacion_v5"   # v5: las pasadas traen el CORRIMIENTO (dx/dy) de la apariencia
+MEMO_PERSONALIZACION = "personalizacion_v6"   # v6: degradados, opacidad/fusion, punteado y la
+                                              # sombra del mismo color (v5: el CORRIMIENTO dx/dy)
 
 
 def alturas_de_pagina(page):
@@ -4476,6 +4993,14 @@ def validar_arte_separado(path_arte, registro_molde, carpeta_fuentes, mapeo, var
             checks.append({"nombre": "Todas las variantes tienen diseño", "ok": False, "aviso": True,
                            "detalle": "esas variantes saldrán sin diseño en esa pieza — " + "; ".join(sin_cubrir)})
 
+    _nr = apariencias_no_reproducibles(path_arte)
+    if _nr:
+        checks.append({"nombre": "Apariencias que no se pueden repetir", "ok": False, "aviso": True,
+                       "detalle": "el nombre/número va a salir sin eso: " + "; ".join(_nr)
+                                  + " — para que salga igual, en Illustrator pasá esa apariencia a "
+                                    "relleno, trazo o degradado (Objeto › Expandir apariencia no sirve: "
+                                    "deja de ser texto)"})
+
     fuera = [f"{p}→mesa {mapeo[p]}" for p in piezas if mapeo.get(p) and not (1 <= int(mapeo[p]) <= len(doc))]
     if fuera:
         checks.append({"nombre": "Mesas de arte válidas", "ok": False, "detalle": "; ".join(fuera)})
@@ -4545,6 +5070,10 @@ class _DocPerezoso:
         if self._doc is None:
             b = self._b
             b["cstream"].write((b["base_stream"] + self._est).encode())
+            try:
+                sumar_patterns(b["out"], b["page"].obj, b)
+            except Exception:
+                pass
             buf = io.BytesIO()
             b["out"].save(buf)
             self._doc = fitz.open("pdf", buf.getvalue())
@@ -6032,11 +6561,43 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
                         # fracción del tamaño, así que acompaña al texto cuando cambia de tamaño.
                         _dx, _dy = float(_p.get("dx") or 0.0) * size, float(_p.get("dy") or 0.0) * size
                         _cm = f"1 0 0 1 {_dx:.4f} {_dy:.4f} cm\n" if (_dx or _dy) else ""
+                        if _p.get("gs"):
+                            # opacidad / modo de fusión del arte (MAPA 829)
+                            _ng = _nombre_gs(_p["gs"])
+                            b.setdefault("_gss", {})[_ng] = _p["gs"]
+                            _cm = f"{_ng} gs\n" + _cm
                         if _p["t"] == "f":
-                            bloques.append(f"q {_cm}{_vals} {_c[0]}\n{_ops}\nf\nQ\n")
+                            _gr = _p.get("grad")
+                            if _gr:
+                                # 🎨 DEGRADADO: la matriz guardada es relativa al texto del arte;
+                                # multiplicada por la del nombre nuevo, el degradado cae donde va.
+                                _an = fnom.ancho_texto(texto, size)
+                                _tmn = [size, 0.0, 0.0, size, cx_final - _an / 2.0, ty]
+                                # el degradado se ESTIRA al ancho del nombre nuevo, como hace
+                                # Illustrator al reajustarlo a la caja del texto (si no, un
+                                # nombre largo termina en color pleno y uno corto se corta).
+                                _f = 1.0
+                                try:
+                                    _av = float(pl.get("ancho") or 0.0) / float(pl.get("size") or size or 1.0)
+                                    _anv = (_an / size) if size else 0.0
+                                    if _av > 0.01 and _anv > 0.01:
+                                        _f = _anv / _av
+                                except Exception:
+                                    _f = 1.0
+                                _mf = _m_mul(_m_mul([float(x) for x in _gr["m"]], [_f, 0, 0, 1, 0, 0]), _tmn)
+                                _nom = _nombre_grad(dict(_gr, m=[round(v, 6) for v in _mf]))
+                                b.setdefault("_grads", {})[_nom] = dict(_gr, m=[round(v, 6) for v in _mf])
+                                bloques.append(f"q {_cm}/Pattern cs {_nom} scn\n{_ops}\nf\nQ\n")
+                            else:
+                                bloques.append(f"q {_cm}{_vals} {_c[0]}\n{_ops}\nf\nQ\n")
                         else:
                             _w = _p["w"] * (sp if mapeo_arte else 1.0) * _k_lim   # a la escala del texto
-                            bloques.append(f"q {_cm}{_vals} {_c[0].upper()}\n{_w:.3f} w 1 j 1 J\n{_ops}\nS\nQ\n")
+                            _dsh = ""
+                            if _p.get("d"):
+                                _ke = (sp if mapeo_arte else 1.0) * _k_lim
+                                _ar = " ".join(f"{float(x) * _ke:g}" for x in _p["d"][0])
+                                _dsh = f"[{_ar}] {float(_p['d'][1]) * _ke:g} d "
+                            bloques.append(f"q {_cm}{_vals} {_c[0].upper()}\n{_dsh}{_w:.3f} w 1 j 1 J\n{_ops}\nS\nQ\n")
                     continue
                 _tz = pl.get("trazo")
                 if _tz:                                # el placeholder tenía BORDE → se respeta
@@ -6208,6 +6769,7 @@ def generar_pedido(plantilla, arte, registro, pers, prendas, carpeta_fuentes, sa
             return {"base": b, "estampado": estampado}
         stream = b["base_stream"] + estampado
         b["cstream"].write(stream.encode())
+        sumar_patterns(out, b["page"].obj, b)        # los degradados del nombre (MAPA 829)
         buf = io.BytesIO()
         out.save(buf)
         # El documento de la pieza (lo que se coloca en la hoja de siempre) Y, aparte, la base y

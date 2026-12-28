@@ -208,6 +208,8 @@ def componer_hoja_pike(colocaciones, cfg, path_salida, signo_rotacion=1, cortes=
         if uu > 1:
             page.obj["/UserUnit"] = int(uu)
         xobjs = pikepdf.Dictionary()
+        pats_pag = pikepdf.Dictionary()      # los degradados del nombre/número (MAPA 829)
+        gss_pag = pikepdf.Dictionary()       # y sus opacidades / modos de fusión
         nombres = {}
         partes = []
         for c in hoja:
@@ -226,10 +228,28 @@ def componer_hoja_pike(colocaciones, cfg, path_salida, signo_rotacion=1, cortes=
             est = pz.get("estampado") or ""
             if est:
                 partes.append(f"q\n{cm}\n".encode("ascii") + est.encode("latin-1") + b"Q\n")
+                # el `scn /TZG…` del estampado necesita SU recurso en esta página (MAPA 829)
+                try:
+                    import motor_pedido as _MP     # local: motor_pedido ya importa este módulo
+                    _p2 = _MP.patterns_pdf(pdf, b)
+                    if _p2 is not None:
+                        for _k, _v in _p2.items():
+                            pats_pag[_k] = _v
+                    _g2 = _MP.extgstates_pdf(pdf, b)
+                    if _g2 is not None:
+                        for _k, _v in _g2.items():
+                            gss_pag[_k] = _v
+                except Exception:
+                    pass
         _cs = (cortes or [])[len(alturas_cm)] if cortes and len(alturas_cm) < len(cortes) else None
         partes.append(ops_cortes(_cs, m, ancho_pag, alto_pag, s, fuente))
         page.obj["/Contents"] = pdf.make_stream(b"".join(partes))
-        page.obj["/Resources"] = pikepdf.Dictionary({"/XObject": xobjs})
+        _res = pikepdf.Dictionary({"/XObject": xobjs})
+        if len(pats_pag):
+            _res["/Pattern"] = pats_pag
+        if len(gss_pag):
+            _res["/ExtGState"] = gss_pag
+        page.obj["/Resources"] = _res
         alturas_cm.append(round(alto_pag / CM, 1))
         consumo_cm += alto_pag / CM
     # Sin comprimir: esta hoja es intermedia — el aplanado para el RIP la vuelve a escribir (y

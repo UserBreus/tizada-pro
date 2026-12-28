@@ -23,7 +23,7 @@ import { devolver, soltarImagen } from '../pdf/prestado.js'
 import { recursosLigeros, sanearOc } from '../molde/paginas.js'
 import { suprimirCapas, aislarCapa, recolorarCapa, aislarObjeto, aislarCapaObjetos,
   limpiarCapasConservandoTalle } from '../molde/capas.js'
-import { MM, CM, opsCont, configBorde, componerBase } from './base.js'
+import { MM, CM, opsCont, configBorde, componerBase, patternsDeBase, extGStatesDeBase } from './base.js'
 import { pyFixed } from '../py.js'
 // las capas del arte y los nombres como Python: `motor/nombres.js` (un solo lugar)
 import { normNombre, CAPAS_NO_PERS, esCapaGuia, esCapaEditable, nombreEditable } from '../nombres.js'
@@ -837,6 +837,10 @@ export function documentoPiezaCaminoA(mupdf, base, estampado = '') {
     xos.put(nom.slice(1), formDePagina(out, mapa, ref.doc, ref.pagina))
   }
   res.put('XObject', xos)
+  const pats = patternsDeBase(out, base)       // los degradados del nombre (MAPA 829)
+  if (pats) res.put('Pattern', pats)
+  const gss = extGStatesDeBase(out, base)      // y sus opacidades / modos de fusión
+  if (gss) res.put('ExtGState', gss)
   const contenido = new TextEncoder().encode(base.baseStream + estampado)
   const page = out.addPage([0, 0, base.W + 2 * base.B, base.H + 2 * base.B], 0, res, contenido)
   out.insertPage(out.countPages(), page)

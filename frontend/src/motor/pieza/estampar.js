@@ -9,6 +9,7 @@
 // `faltantes` y `prestados`.
 import { pyFixed, pyG, pyRound } from '../py.js'
 import { normNombre, normGenerico } from '../nombres.js'
+import { mMul } from '../arte/personalizacion.js'
 export { normNombre, normGenerico }
 import { MM, CM } from './base.js'
 
@@ -440,6 +441,30 @@ export function anclaEtiqueta(cont, posicion, sizePt) {
            angulo: 0.0, size_pt: pyRound(sizePt, 2), fuente: 'Arial-BoldMT', h: 'centro' }
 }
 
+// ─── NOMBRE DEL RECURSO DEL DEGRADADO (gemelo de `_nombre_grad` en motor_pedido.py) ───────────
+function canonGrad(deg) {
+  const g = (v) => pyG(Number(v))
+  const fn = (d) => (d.t === 2)
+    ? `2(${(d.c0 || []).map(g).join(',')};${(d.c1 || []).map(g).join(',')};${g(d.n ?? 1)})`
+    : `3(${(d.fns || []).map(fn).join('|')};${(d.bounds || []).map(g).join(',')};${(d.enc || []).map(g).join(',')})`
+  return `${Math.trunc(deg.tipo)}|${(deg.coords || []).map(g).join(',')}|${Math.trunc(deg.ncomp)}|` +
+         `${deg.ext[0] ? '1' : '0'}${deg.ext[1] ? '1' : '0'}|${(deg.m || []).map(g).join(',')}|${fn(deg.fn)}`
+}
+
+function fnv1a(txt) {
+  const bytes = new TextEncoder().encode(txt)
+  let h = 0x811C9DC5
+  for (const b of bytes) h = Math.imul(h ^ b, 0x01000193) >>> 0
+  return h.toString(16).padStart(8, '0')
+}
+
+export function nombreGrad(deg) { return '/TZG' + fnv1a(canonGrad(deg)) }
+
+/** Nombre del recurso de opacidad/fusión (gemelo de `_nombre_gs`). */
+export function nombreGs(g) {
+  return '/TZS' + fnv1a(`${g.ca ?? 1}|${g.CA ?? 1}|${g.bm ?? ''}`)
+}
+
 const colorCmyk = (vals, op) => vals.slice(0, 4).map((v) => pyG(Number(v))).join(' ') + ' ' + op
 
 /**
@@ -547,13 +572,13 @@ export function estamparPieza({ base, ph, persona, talle, pieza, nro, variante =
         throw new Error(`La tipografía «${fps}» no puede estampar ${c} de «${texto}», y la predeterminada tampoco. Sacá ${falta.length === 1 ? 'ese carácter' : 'esos caracteres'} del texto.`)
       }
       let ops
+      let cxFinal = 0, ty = 0      // también los usa el degradado (más abajo)
       if (fiel) {
         // (x, y, x0, x1) del arte → coords de la pieza (posición + bordes del renglón)
         const glifos = bp.map(([px, py, ex0, ex1]) => [...T(px, py), T(ex0, py)[0], T(ex1, py)[0]])
         ops = fnom.opsTextoFiel(texto, size, glifos)
       } else {
         // texto plano centrado en el placeholder (en el camino B `baseline_pts` siempre está vacío)
-        let cxFinal, ty
         if (separado) {
           cxFinal = B + (W - awArte) / 2 + pl.cx * sp
           ty = B + (1 - pl.baseline_y / ha) * H
@@ -571,11 +596,45 @@ export function estamparPieza({ base, ph, persona, talle, pieza, nro, variante =
           // Cada capa de la apariencia va en SU lugar: el corrimiento viene en fracción del tamaño,
           // así que acompaña al texto cuando cambia de tamaño.
           const dx = Number(p.dx || 0) * size, dy = Number(p.dy || 0) * size
-          const cm = (dx || dy) ? `1 0 0 1 ${pyFixed(dx, 4)} ${pyFixed(dy, 4)} cm\n` : ''
-          if (p.t === 'f') bloques.push(`q ${cm}${vals} ${c[0]}\n${ops}\nf\nQ\n`)
+          let cm = (dx || dy) ? `1 0 0 1 ${pyFixed(dx, 4)} ${pyFixed(dy, 4)} cm\n` : ''
+          if (p.gs) {
+            // opacidad / modo de fusión del arte (MAPA 829)
+            const ng = nombreGs(p.gs)
+            base._gss = base._gss || {}
+            base._gss[ng] = p.gs
+            cm = `${ng} gs\n` + cm
+          }
+          if (p.t === 'f') {
+            if (p.grad) {
+              // 🎨 DEGRADADO: la matriz guardada es relativa al texto del arte; multiplicada por
+              // la del nombre nuevo (y estirada a su ancho) cae donde va. Gemelo de generar_pieza.
+              const an = fnom.anchoTexto(texto, size)
+              let f = 1.0
+              try {
+                const av = Number(pl.ancho || 0) / Number(pl.size || size || 1)
+                const anv = size ? (an / size) : 0
+                if (av > 0.01 && anv > 0.01) f = anv / av
+              } catch { f = 1.0 }
+              const mf = mMul(mMul(p.grad.m.map(Number), [f, 0, 0, 1, 0, 0]),
+                              [size, 0, 0, size, cxFinal - an / 2, ty]).map((v) => pyRound(v, 6))
+              const nom = nombreGrad({ ...p.grad, m: mf })
+              // el recurso viaja en la BASE, como en Python (`b["_grads"]`): el mismo
+              // estampado se pega en la pieza, en la hoja compartida y en la vista previa.
+              base._grads = base._grads || {}
+              base._grads[nom] = { ...p.grad, m: mf }
+              bloques.push(`q ${cm}/Pattern cs ${nom} scn\n${ops}\nf\nQ\n`)
+            } else {
+              bloques.push(`q ${cm}${vals} ${c[0]}\n${ops}\nf\nQ\n`)
+            }
+          }
           else {
             const w = Number(p.w) * (separado ? sp : 1.0) * kLim   // a la escala del texto
-            bloques.push(`q ${cm}${vals} ${String(c[0]).toUpperCase()}\n${pyFixed(w, 3)} w 1 j 1 J\n${ops}\nS\nQ\n`)
+            let dsh = ''
+            if (p.d) {
+              const ke = (separado ? sp : 1.0) * kLim
+              dsh = `[${p.d[0].map((x) => pyG(Number(x) * ke)).join(' ')}] ${pyG(Number(p.d[1]) * ke)} d `
+            }
+            bloques.push(`q ${cm}${vals} ${String(c[0]).toUpperCase()}\n${dsh}${pyFixed(w, 3)} w 1 j 1 J\n${ops}\nS\nQ\n`)
           }
         }
         continue
