@@ -7,6 +7,8 @@ trabajos/
 # Python
 __pycache__/
 *.pyc
+# caché que el motor deja al lado del arte que lee (también en pruebas_apariencias/)
+memo_cache/
 
 # Frontend: dependencias y build (se regeneran con npm install / npm run build)
 frontend/node_modules/

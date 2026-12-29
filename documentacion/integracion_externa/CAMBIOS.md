@@ -13,6 +13,19 @@ Si una actualización no trae nada para su sistema, igual tiene su entrada dicie
 
 ---
 
+## 29/12/2026 · los efectos del nombre y del número se copian solos
+
+**¿Hay que cambiar algo en su sistema? No.** No hay rutas, campos ni códigos nuevos.
+
+- **Contesta distinto (el dibujo del PDF):** si el nombre o el número del arte trae degradado, transparencia, sombra
+  (dura o difuminada), resplandor, copias corridas, patrón o una tinta plana (Pantone), ahora sale igual en cada
+  prenda. Antes se perdía o salía de otro color. Los artes sin esos efectos salen como siempre.
+- **Contesta distinto (avisos):** si el arte usa un efecto que no se puede copiar (desenfoque, desvanecido, brillo
+  interior), llega la alarma `arte-observado` con el texto «Efectos del nombre/número que no se copian — …».
+  El código ya existía y **no frena** el pedido.
+- **Límite:** en los moldes que ya traen el diseño adentro, esos efectos todavía no se copian ni se avisan.
+- Nada cambió de nombre ni se sacó.
+
 ## 04/12/2026 · la ventana del talle doble (sólo pantalla)
 
 **¿Hay que cambiar algo en su sistema? No.** Es sólo la pantalla de TIZADA PRO al subir un molde: el rechazo de un
